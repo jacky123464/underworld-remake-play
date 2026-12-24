@@ -39,6 +39,11 @@
   --bar-h: 56px;
   --safe-top: env(safe-area-inset-top, 0px);
   --safe-bottom: env(safe-area-inset-bottom, 0px);
+  /* 左右邊距：全螢幕橫拿時要讓開鏡頭孔（env 有值時才會比 --gutter 大） */
+  --safe-left: env(safe-area-inset-left, 0px);
+  --safe-right: env(safe-area-inset-right, 0px);
+  --side-left: max(var(--gutter), var(--safe-left));
+  --side-right: max(var(--gutter), var(--safe-right));
 
   color-scheme: dark;
 }
@@ -135,7 +140,7 @@ html[data-motion="reduced"] * { animation-duration: 3s; }
 .panel-wrap {
   position: absolute; inset: 0;
   display: flex; align-items: center; justify-content: center;
-  padding: calc(var(--gutter) + var(--safe-top)) var(--gutter) calc(var(--gutter) + var(--safe-bottom));
+  padding: calc(var(--gutter) + var(--safe-top)) var(--side-right) calc(var(--gutter) + var(--safe-bottom)) var(--side-left);
   background: rgba(3, 4, 5, 0.72);
   animation: fade-in 0.25s ease;
 }
@@ -178,7 +183,7 @@ html[data-motion="reduced"] * { animation-duration: 3s; }
 .dialogue-wrap {
   position: absolute; inset: 0;
   display: flex; align-items: flex-end;
-  padding: var(--gutter) var(--gutter) calc(var(--gutter) + var(--safe-bottom));
+  padding: var(--gutter) var(--side-right) calc(var(--gutter) + var(--safe-bottom)) var(--side-left);
   background: linear-gradient(180deg, transparent 40%, rgba(3, 4, 5, 0.7));
   cursor: pointer;
 }
@@ -274,7 +279,7 @@ html[data-motion="reduced"] * { animation-duration: 3s; }
 }
 .cover {
   position: absolute; inset: 0; display: flex; flex-direction: column; justify-content: space-between; align-items: center;
-  padding: calc(min(7vh, 60px) + var(--safe-top)) var(--gutter) calc(18px + var(--safe-bottom));
+  padding: calc(min(7vh, 60px) + var(--safe-top)) var(--side-right) calc(18px + var(--safe-bottom)) var(--side-left);
 }
 .cover-head { align-self: flex-end; display: flex; flex-direction: row-reverse; gap: 10px; margin-right: 2px; }
 .cover-title {
@@ -328,7 +333,7 @@ html[data-motion="reduced"] * { animation-duration: 3s; }
 .cover-mini-seal.is-seen { border-color: transparent; color: #f0dcc0; background: radial-gradient(circle at 35% 30%, #c8363b, var(--seal) 60%, #8e1d22); }
 /* 橫式（平板、電腦、手機橫拿）：標題在右側，按鈕收在標題下方 */
 @media (min-aspect-ratio: 4/5) {
-  .cover { align-items: flex-end; padding: calc(6vh + var(--safe-top)) 7vw calc(4vh + var(--safe-bottom)); }
+  .cover { align-items: flex-end; padding: calc(6vh + var(--safe-top)) max(7vw, var(--safe-right)) calc(4vh + var(--safe-bottom)) var(--side-left); }
   .cover-head { width: 330px; justify-content: center; gap: 2vh; margin: 0; }
   .cover-title { font-size: min(13.5vh, 11vw); }
   .cover-tagline { font-size: clamp(13px, 2.6vh, 24px); }
@@ -336,8 +341,15 @@ html[data-motion="reduced"] * { animation-duration: 3s; }
   .cover-shade { background: radial-gradient(ellipse 34% 90% at 86% 42%, rgba(3, 6, 8, 0.72), transparent 74%), linear-gradient(0deg, rgba(3, 5, 7, 0.75), transparent 26%); }
 }
 @media (min-aspect-ratio: 4/5) and (max-height: 460px) {
-  .cover { padding-right: 4vw; }
+  .cover { padding-right: max(4vw, var(--safe-right)); }
   .cover-start { min-height: 48px; font-size: 23px; }
+}
+@media (min-aspect-ratio: 4/5) and (max-height: 390px) {              /* 手機橫拿、網址列還在的時候只剩三百多 px 高：收緊，最下面一排才不會貼到底邊 */
+  .cover { padding-top: calc(3vh + var(--safe-top)); padding-bottom: calc(3vh + var(--safe-bottom)); }
+  .cover-title { font-size: min(12.5vh, 11vw); }
+  .cover-tagline { font-size: 12px; letter-spacing: 0.08em; }
+  .cover-sub { padding-top: 2px; } .cover-seal { display: none; }
+  .cover-start { min-height: 44px; font-size: 21px; } .cover-foot { gap: 2px; }
 }
 
 /* 四結局（ui/screens/endings）：金色框角的舊籤 */
@@ -378,7 +390,7 @@ html[data-motion="reduced"] * { animation-duration: 3s; }
 .explore-top, .explore-bottom {
   position: absolute; left: 0; right: 0; z-index: 2; pointer-events: none;
   display: flex; align-items: center; gap: 8px;
-  padding: 0 calc(var(--gutter) - 6px);
+  padding: 0 calc(var(--side-right) - 6px) 0 calc(var(--side-left) - 6px);
 }
 .explore-top > *, .explore-bottom > * { pointer-events: auto; }
 .explore-top > .scene-name, .explore-top > .lamp-bar { pointer-events: none; }
@@ -429,15 +441,17 @@ button.preview-badge { min-height: 44px; padding: 0 12px; font: inherit; font-si
 /* 3D 自由走動 */
 .stage.is-free { touch-action: none; cursor: crosshair; }
 .walk-toggle {
-  position: absolute; top: calc(var(--hud-top) + 4px); right: 10px; z-index: 3;
+  position: absolute; top: calc(var(--hud-top) + 4px); right: calc(var(--side-right) - 6px); z-index: 3;
   min-height: 44px; padding: 0 14px; border-radius: 22px;
   border: 1px solid rgba(201, 165, 74, 0.34); background: rgba(8, 11, 13, 0.55); color: var(--paper0);
   font: inherit; font-size: 13px; letter-spacing: 0.06em; cursor: pointer; text-shadow: 0 1px 3px #000;
 }
 .compare-toggle { top: calc(var(--hud-top) + 56px); border-color: rgba(233, 196, 106, 0.6); }
+.fs-toggle { top: calc(var(--hud-top) + 56px); border-color: rgba(79, 209, 181, 0.45); }                     /* 不小心離開全螢幕時才出現 */
+.compare-toggle:not([hidden]) ~ .fs-toggle { top: calc(var(--hud-top) + 108px); }
 .walk-toggle[aria-pressed="true"] { border-color: rgba(79, 209, 181, 0.45); }
 .joystick {
-  position: absolute; left: 16px; bottom: calc(var(--hud-bottom) + 8px); z-index: 3;
+  position: absolute; left: var(--side-left); bottom: calc(var(--hud-bottom) + 8px); z-index: 3;
   width: 120px; height: 120px; border-radius: 50%;
   border: 1px solid rgba(233, 220, 184, 0.2); background: radial-gradient(circle, rgba(79, 209, 181, 0.05), rgba(6, 9, 11, 0.32));
   display: flex; align-items: center; justify-content: center; touch-action: none;
@@ -535,7 +549,7 @@ html[data-motion="off"] .hotspot:not(.is-seen)::after { opacity: 0.5; transform:
 .btn.usable-toggle { white-space: nowrap; flex: none; }
 .btn.usable-toggle.is-on { border-color: var(--gold); color: var(--gold); }
 .usable-panel {
-  position: absolute; right: 8px; bottom: calc(var(--hud-bottom) + 6px); z-index: 4; width: min(320px, calc(100% - 16px)); max-height: 55%;
+  position: absolute; right: calc(var(--side-right) - 8px); bottom: calc(var(--hud-bottom) + 6px); z-index: 4; width: min(320px, calc(100% - 16px)); max-height: 55%;
   overflow-y: auto; padding: 8px; border-radius: var(--radius);
   background: rgba(7, 8, 10, 0.86); border: 1px solid rgba(201, 165, 74, 0.45);
 }
@@ -622,7 +636,7 @@ html[data-motion="off"] .hotspot:not(.is-seen)::after { opacity: 0.5; transform:
 .setting legend { font-family: var(--font-title); font-size: 17px; margin-bottom: 6px; }
 .segmented { display: flex; flex-wrap: wrap; gap: 6px; }
 .seg {
-  min-height: 40px; padding: 6px 12px; border-radius: var(--radius);
+  min-height: 44px; padding: 6px 12px; border-radius: var(--radius);
   border: 1px solid var(--panel-line); background: transparent; color: var(--paper-ink); cursor: pointer;
 }
 .seg.is-on { background: rgba(140, 36, 36, 0.75); border-color: rgba(222, 140, 90, 0.7); color: #fbeecb; }
@@ -729,12 +743,12 @@ html[data-motion="off"] .hotspot:not(.is-seen)::after { opacity: 0.5; transform:
 .cutscene { position: absolute; inset: 0; cursor: pointer; outline: none; }
 .cutscene-canvas { position: absolute; inset: 0; width: 100%; height: 100%; display: block; }
 .cutscene-caption {
-  position: absolute; left: var(--gutter); right: var(--gutter); bottom: calc(64px + var(--safe-bottom));
+  position: absolute; left: var(--side-left); right: var(--side-right); bottom: calc(64px + var(--safe-bottom));
   text-align: center; white-space: pre-line;
   font-family: var(--font-title); font-size: clamp(18px, 5vw, 24px);
   text-shadow: 0 2px 8px #000; animation: fade-in 0.8s ease;
 }
-.cutscene-hint { position: absolute; right: var(--gutter); bottom: calc(16px + var(--safe-bottom)); font-size: 12px; opacity: 0.5; margin: 0; }
+.cutscene-hint { position: absolute; right: var(--side-right); bottom: calc(16px + var(--safe-bottom)); font-size: 12px; opacity: 0.5; margin: 0; }
 
 /* ---------- 結局 ---------- */
 .screen-ending { overflow-y: auto; background: radial-gradient(ellipse at 50% 35%, #1d1512, var(--ink0) 70%); }
@@ -924,6 +938,13 @@ UW.define('anim/timeline', ['systems/motion', 'art/palette', 'art/draw', 'art/ba
       render(t);
       raf = requestAnimationFrame(frame);
     }
+
+    // 播完停在最後一格時，畫面大小變了（進出全螢幕、轉向）要重畫，才不會被拉長
+    function onResize() {
+      if (!canvas.isConnected) window.removeEventListener('resize', onResize);
+      else if (finished) render(cut.duration);
+    }
+    window.addEventListener('resize', onResize);
 
     (cut.art || []).forEach(function (id) { backdrop.preload(id, function () { if (finished && canvas.isConnected) render(cut.duration); }); });
     if (motion.animated()) raf = requestAnimationFrame(frame);
@@ -4534,6 +4555,10 @@ UW.define('content/strings', [], function () {
     'settings.preview.hint': '直接逛八個場景，沒有道具和對話。會先看到還沒走到的場景；目前的進度不會變。',
     'settings.preview.onHint': '正在預覽。離開後回到原本的進度。',
     'settings.preview.enter': '進入預覽',
+    'settings.fullscreen': '全螢幕',
+    'settings.fullscreen.hint': '點第一下就進入全螢幕。手機用返回手勢、電腦按 Esc 可以離開；再按「開」就回來。',
+    'settings.fullscreen.unsupported': '這個瀏覽器或開啟方式不支援全螢幕。',
+    'explore.fullscreen': '回到全螢幕',
     'settings.on': '開',
     'settings.off': '關',
 
@@ -4882,6 +4907,11 @@ UW.define('core/save', ['core/state', 'core/events', 'systems/preview'], functio
     if (d.meta) { d.meta.settings = d.meta.settings || {}; if (!d.meta.settings.view) d.meta.settings.view = 'auto'; }
     d.version = 6; return d;
   };
+  // v6 → v7：設定多了全螢幕，預設開（2026-12-24 使用者要求）
+  migrations[6] = function (d) {
+    if (d.meta) { d.meta.settings = d.meta.settings || {}; if (d.meta.settings.fullscreen == null) d.meta.settings.fullscreen = true; }
+    d.version = 7; return d;
+  };
   var timer = null;
 
   function storage() {
@@ -5033,21 +5063,21 @@ UW.define('core/save', ['core/state', 'core/events', 'systems/preview'], functio
  *   },
  *   meta: {                  // 跨輪保存；重新開始不清
  *     endingsSeen[], titles[], codexGold,
- *     settings{ motion: 'auto'|'full'|'reduced'|'off', sound: bool, volume: 0..1, lookSens: 0.25..5（滑鼠靈敏度倍率）, quality: 'auto'|'low'|'medium'|'high'（畫質） }
+ *     settings{ motion: 'auto'|'full'|'reduced'|'off', sound: bool, volume: 0..1, lookSens: 0.25..5（滑鼠靈敏度倍率）, quality: 'auto'|'low'|'medium'|'high'（畫質）, view: 'auto'|'2d', fullscreen: bool（全螢幕，預設開） }
  *   }
  * }
  */
 UW.define('core/state', ['core/events'], function (events) {
   'use strict';
 
-  var SAVE_VERSION = 6;               // 2：settings 新增 lookSens（滑鼠靈敏度）；3：lookSens 重新定基準（新 1 倍＝舊 0.2 倍）；4：settings 新增 quality（畫質）；5：音效預設改為開啟（舊存檔一次性打開）；6：settings 新增 view（畫面 3D／2D）
+  var SAVE_VERSION = 7;               // 2：settings 新增 lookSens（滑鼠靈敏度）；3：lookSens 重新定基準（新 1 倍＝舊 0.2 倍）；4：settings 新增 quality（畫質）；5：音效預設改為開啟（舊存檔一次性打開）；6：settings 新增 view（畫面 3D／2D）；7：settings 新增 fullscreen（全螢幕，預設開）
 
   function initialMeta() {
     return {
       endingsSeen: [],
       titles: [],
       codexGold: false,
-      settings: { motion: 'auto', sound: true, volume: 0.5, lookSens: 1, quality: 'auto', view: 'auto' }
+      settings: { motion: 'auto', sound: true, volume: 0.5, lookSens: 1, quality: 'auto', view: 'auto', fullscreen: true }
     };
   }
 
@@ -5367,12 +5397,12 @@ UW.define('core/worlds', ['worlds/index', 'core/state'], function (catalog, stor
  * main.js — 啟動點：組裝各模組
  *
  * 順序：載入所有系統（讓它們註冊效果與事件）→ 初始化 router → 自動註冊 ui/screens/* →
- *       讀檔 → 動畫／音效設定 → 進首頁。
+ *       讀檔 → 動畫／音效／全螢幕設定 → 進首頁。
  * 新增畫面：在 ui/screens/ 加檔即可，這裡不用改。
  */
 UW.define('main', [
-  'core/state', 'core/router', 'core/save', 'systems/motion', 'systems/audio', 'systems/preview'
-], function (store, router, save, motion, audio, preview) {
+  'core/state', 'core/router', 'core/save', 'systems/motion', 'systems/audio', 'systems/preview', 'systems/fullscreen'
+], function (store, router, save, motion, audio, preview, fullscreen) {
   'use strict';
 
   var SYSTEMS = [
@@ -5398,6 +5428,7 @@ UW.define('main', [
       save.init();
       motion.init();
       audio.init();
+      fullscreen.init();
       if (window.UW_DEV && UW.has('systems/devtools')) UW.require('systems/devtools').install();
       if (preview.on()) preview.start().catch(function (err) { fatal(root, err); });   // 場景預覽版：直接進場景
       else router.go('home');
@@ -6125,6 +6156,69 @@ UW.define('systems/ending', [
   actions.register('evaluateEnding', function (e, ctx) { return reach(evaluate(), ctx); });
 
   return { def: def, evaluate: evaluate, reach: reach, list: function () { return content().order.slice(); } };
+});
+
+;
+/* src/systems/fullscreen.js */
+/*
+ * systems/fullscreen.js — 全螢幕（設定 settings.fullscreen，預設開；2026-12-24 使用者要求）
+ *
+ * 瀏覽器規定全螢幕一定要由玩家的點擊觸發，所以「預設開」＝進遊戲後第一次點擊（通常是「開始探索」）就進全螢幕。
+ *   玩家自己離開（手機返回手勢、電腦 Esc）→ 不硬拉回去，探索畫面右上會出現「回到全螢幕」（offer()）。
+ *   切到別的 App 時被系統關掉的 → 回來後下一次點擊自動恢復。
+ *   電腦第一人稱時按 Esc 是要叫出游標，瀏覽器會連全螢幕一起關 → 一樣算「不是故意的」，點回畫面就恢復。
+ *   設定裡再按一次「開」也會回到全螢幕；「關」立刻離開，而且會記住。
+ * 不支援的環境（iPhone 的 Safari、沒開放全螢幕權限的內嵌框架，例如 Artifact）：available() 是 false，什麼都不做。
+ *
+ *   available() 支援嗎　wanted() 設定是開的嗎　active() 現在是全螢幕嗎　offer() 該不該顯示「回到全螢幕」
+ *   enter()／exit()　事件 'fullscreen:changed' { on }
+ * 規則：factory 不碰 DOM（Node 的 content-check 也會載入），只在 init() 之後才用。
+ */
+UW.define('systems/fullscreen', ['core/state', 'core/events'], function (store, events) {
+  'use strict';
+
+  var armed = true;                 // 下一次點擊要不要自動進全螢幕
+  var unlockedAt = -1e9;            // 滑鼠鎖定上一次解除的時間（毫秒）
+
+  function root() { return document.documentElement; }
+  function available() {
+    return !!((document.fullscreenEnabled && root().requestFullscreen) || (document.webkitFullscreenEnabled && root().webkitRequestFullscreen));
+  }
+  function active() { return !!(document.fullscreenElement || document.webkitFullscreenElement); }
+  function wanted() { return store.get().meta.settings.fullscreen !== false; }
+  function offer() { return available() && wanted() && !active() && !armed; }
+
+  function quiet(p) { return p && p.catch ? p.catch(function () { /* 瀏覽器不肯就算了，遊戲照玩 */ }) : p; }
+  function enter() {
+    if (!available() || active()) return;
+    var r = root();
+    quiet(r.requestFullscreen ? r.requestFullscreen({ navigationUI: 'hide' }) : r.webkitRequestFullscreen());
+  }
+  function exit() {
+    if (!active()) return;
+    quiet(document.exitFullscreen ? document.exitFullscreen() : document.webkitExitFullscreen());
+  }
+
+  function onChange() {
+    var on = active();
+    if (on && !wanted()) { exit(); return; }                       // 還在進全螢幕的途中就按了「關」
+    armed = !on && (document.hidden || !!document.pointerLockElement || Date.now() - unlockedAt < 400);
+    events.emit('fullscreen:changed', { on: on });
+  }
+
+  function init() {
+    if (!available()) return;
+    ['fullscreenchange', 'webkitfullscreenchange'].forEach(function (ev) { document.addEventListener(ev, onChange); });
+    document.addEventListener('pointerlockchange', function () { if (!document.pointerLockElement) unlockedAt = Date.now(); });
+    // click 才算「玩家的點擊」（觸控的 pointerdown 不算）；用 capture，按鈕自己的動作照常執行
+    document.addEventListener('click', function () { if (armed && wanted()) enter(); }, true);
+    events.on('state:changed', function (c) {
+      if (c.action.type !== 'settings/set' || c.action.key !== 'fullscreen') return;
+      if (wanted()) enter(); else exit();
+    });
+  }
+
+  return { init: init, available: available, wanted: wanted, active: active, offer: offer, enter: enter, exit: exit };
 });
 
 ;
@@ -7346,15 +7440,16 @@ UW.define('ui/screens/endings', ['ui/dom', 'core/state', 'core/worlds', 'core/st
  * 使用文物：物品欄點一下＝拿在手上（數字鍵 1–9 也可以，Q 放下），再點熱點（或準星對準按左鍵）＝ hotspot.use()。
  * 拿著文物時，畫面下方出現提示條（點它看文物說明，✕ 放下）。
  * 版本切換鈕（systems/compare）：同一場景有兩版 3D 時，當場換畫布比對。
+ * 不小心離開全螢幕時（設定是開的），右上多一顆「回到全螢幕」（systems/fullscreen 的 offer）。
  * 場景預覽（systems/preview）：不放熱點、物品欄、魂燈、圖鑑；下方是「‹ 上一個／下一個 ›」（頭尾相接）；從設定進來的，右上角是「離開預覽」。
  */
 UW.define('ui/screens/explore', [
   'ui/dom', 'core/state', 'core/router', 'core/strings', 'core/worlds',
   'systems/scene', 'systems/hotspot', 'systems/lamps',
   'ui/components/lamp-bar', 'ui/components/inventory-bar', 'art/renderer3d', 'ui/components/toast',
-  'systems/held', 'systems/inventory', 'core/events', 'art/relics', 'systems/preview', 'systems/compare', 'systems/motion'
+  'systems/held', 'systems/inventory', 'core/events', 'art/relics', 'systems/preview', 'systems/compare', 'systems/motion', 'systems/fullscreen'
 ], function (dom, store, router, S, worlds, scene, hotspot, lamps, lampBar, inventoryBar, renderer, toast,
-  held, inventory, events, relicArt, preview, compare, motion) {
+  held, inventory, events, relicArt, preview, compare, motion, fullscreen) {
   'use strict';
   var h = dom.h;
   var walking = true;         // 自由走動模式（預設開）：這次開遊戲期間記住（換場景沿用），不寫進存檔
@@ -7449,7 +7544,7 @@ UW.define('ui/screens/explore', [
         viewMode = store.get().meta.settings.view || 'auto';
         view.destroy();
         view = makeView();
-        [spots, walkBtn, compareBtn, crosshair, lockPrompt, heldBar, usablePanel].forEach(function (n) { stage.appendChild(n); });
+        [spots, walkBtn, compareBtn, fsBtn, crosshair, lockPrompt, heldBar, usablePanel].forEach(function (n) { stage.appendChild(n); });
         view.onChange(function () { place(); refreshWalk(); });
         place(); refreshWalk();
       }
@@ -7463,6 +7558,10 @@ UW.define('ui/screens/explore', [
         onclick: function () { compare.toggle(); compareBtn.textContent = compareText(); rebuildView(); }
       }, compareText());
       stage.appendChild(compareBtn);
+      var fsBtn = h('button.walk-toggle.fs-toggle', { hidden: !fullscreen.offer(), onclick: fullscreen.enter }, S.t('explore.fullscreen'));
+      stage.appendChild(fsBtn);
+      function refreshFs() { fsBtn.hidden = !fullscreen.offer(); }
+      var offFs = events.on('fullscreen:changed', refreshFs);
       // 第一人稱（滑鼠鎖定）：畫面中央準星，對準熱點時亮起並顯示名稱；沒鎖定時提示點一下畫面
       var aimLabel = h('span.crosshair-label');
       var crosshair = h('div.crosshair', { 'aria-hidden': 'true', hidden: true }, h('span.crosshair-dot'), aimLabel);
@@ -7603,9 +7702,9 @@ UW.define('ui/screens/explore', [
       return {
         onState: function () {
           if ((store.get().meta.settings.view || 'auto') !== viewMode) rebuildView();
-          refreshSpots(); refreshBars(); refreshWalk(); refreshUsable();
+          refreshSpots(); refreshBars(); refreshWalk(); refreshUsable(); refreshFs();
         },
-        unmount: function () { if (sizer) sizer.disconnect(); view.destroy(); offHeld(); window.removeEventListener('keydown', onKey); if (inv.destroy) inv.destroy(); }
+        unmount: function () { if (sizer) sizer.disconnect(); view.destroy(); offHeld(); offFs(); window.removeEventListener('keydown', onKey); if (inv.destroy) inv.destroy(); }
       };
     }
   };
@@ -7940,12 +8039,12 @@ UW.define('ui/screens/puzzle', [
 ;
 /* src/ui/screens/settings.js */
 /*
- * ui/screens/settings.js — 設定：動畫強弱、音效、畫質、滑鼠靈敏度、預覽模式、重新開始
+ * ui/screens/settings.js — 設定：全螢幕、動畫強弱、音效、畫質、滑鼠靈敏度、預覽模式、重新開始
  * 滑鼠靈敏度（settings.lookSens，倍率 0.25～5；存檔 v3 起 1 倍＝舊版的 0.2 倍）：拖曳滑桿時直接寫入設定，但不重繪畫面（重繪會打斷拖曳）。
  */
 UW.define('ui/screens/settings', [
-  'ui/dom', 'core/state', 'core/router', 'core/strings', 'ui/components/panel', 'systems/game', 'systems/quality', 'systems/preview', 'art/gpu3d'
-], function (dom, store, router, S, panel, game, quality, preview, gpu3d) {
+  'ui/dom', 'core/state', 'core/router', 'core/strings', 'ui/components/panel', 'systems/game', 'systems/quality', 'systems/preview', 'art/gpu3d', 'systems/fullscreen'
+], function (dom, store, router, S, panel, game, quality, preview, gpu3d, fullscreen) {
   'use strict';
   var h = dom.h;
   var MOTION = ['auto', 'full', 'reduced', 'off'];
@@ -7990,6 +8089,16 @@ UW.define('ui/screens/settings', [
                   h('legend', S.t('settings.preview')),
                   h('p.setting-hint', S.t(preview.on() ? 'settings.preview.onHint' : 'settings.preview.hint')),
                   h('button.btn.ghost', { onclick: preview.on() ? preview.leave : preview.enter }, S.t(preview.on() ? 'preview.leave' : 'settings.preview.enter'))),
+            h('fieldset.setting',                                              // 全螢幕（2026-12-24）；「開」已經亮著也能再按，用來回到全螢幕
+              h('legend', S.t('settings.fullscreen')),
+              h('p.setting-hint', S.t(fullscreen.available() ? 'settings.fullscreen.hint' : 'settings.fullscreen.unsupported')),
+              fullscreen.available() ? h('div.segmented', [true, false].map(function (v) {
+                var on = fullscreen.wanted() === v;
+                return h('button.seg' + (on ? '.is-on' : ''), {
+                  'aria-pressed': on ? 'true' : 'false',
+                  onclick: function () { set('fullscreen', v); }
+                }, S.t(v ? 'settings.on' : 'settings.off'));
+              })) : null),
             h('fieldset.setting',
               h('legend', S.t('settings.motion')),
               h('div.segmented', MOTION.map(function (m) {
