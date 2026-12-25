@@ -1459,6 +1459,315 @@ UW.define('art/effects', ['art/palette', 'art/draw'], function (P, D) {
 });
 
 ;
+/* src/art/gpu3d-ultra.js */
+/*
+ * art/gpu3d-ultra.js — 「極致」畫質專用的繪圖流程（2026-12-25；給有獨立顯示卡的電腦）
+ *
+ * 只有 systems/quality 是 'ultra' 時才載入管線；其他畫質完全不經過這裡，畫面與效能都不變。比「高」多做：
+ *   1. 點光源投影：每盞燈一個方塊投影貼圖（預設 1024 見方 × 6 面），柱子、人、欄杆都會被燈籠照出影子。場景是靜態的，只在網格變動時重畫。
+ *   2. 主光軟影：先找遮擋物的距離再決定模糊多寬——貼著地的影子利、離得遠的影子散。
+ *   3. 環境遮蔽＋間接光（半解析度）：縫隙、牆角、物件底下變暗；燈照亮的東西把顏色反彈到旁邊。
+ *   4. 體積光（半解析度）：沿視線一步步累積霧裡的光，會被投影擋住，所以看得到光束與影子的邊。
+ *   5. 物件著色加料：表面再疊一層細紋、石木布有正確的粗糙反光。
+ * 用法（art/renderer3d）：
+ *   var X = await ultra.create(G, def, 邊長)    → 這個場景用的一套資源
+ *   X.track(gm, builtMesh)                      登記會投影的網格（extras 也要）
+ *   gpu3d.target(G, canvas, false, true, X)、gpu3d.draw(…, { ultra: X })
+ *   X.destroy()
+ * 場景可選的欄位：light.volume（體積光強度，預設 1）、light.shade（遮蔽強度，預設 1）、light.bounce（間接光，預設 1）；
+ *   lights[i].near（離燈多近的東西不投影＝燈籠自己的殼，預設 .5 公尺）、lights[i].noShadow。
+ */
+UW.define('art/gpu3d-ultra', ['art/gpu3d'], function (gpu3d) {
+  'use strict';
+
+  var NL = gpu3d.MAX_LIGHTS, DFMT = 'depth16unorm', HALF = 'rgba16float';
+  var W = gpu3d.wgsl;
+
+  // ---------------- WGSL ----------------
+  // 點光源投影：cs＝8 盞燈 × 6 面；lx[k] = 近裁切面, 有沒有投影, 遠裁切面
+  function cubeWgsl(g, b0) {
+    return [
+      'struct LX { l: array<vec4f, 8>, p: vec4f, q: vec4f };',      // p = 體積光, 遮蔽, 間接光, 體積光最遠；q = 半解析度 w h
+      '@group(' + g + ') @binding(' + b0 + ') var cs: texture_depth_cube_array;',
+      '@group(' + g + ') @binding(' + (b0 + 1) + ') var<uniform> lx: LX;',
+      'fn cref(k: i32, v: vec3f) -> f32 { let a = abs(v); let m = max(a.x, max(a.y, a.z)); let n = lx.l[k].x; let f = lx.l[k].z; return f / (f - n) * (1. - n / max(m, .001)); }',
+      // 一次取樣（體積光用）
+      'fn lvis1(k: i32, p: vec3f) -> f32 { if (lx.l[k].y < .5) { return 1.; } let v = p - g.lp[k].xyz; return textureSampleCompareLevel(cs, shSmp, v, k, cref(k, v) - .0009); }',
+      // 八點、每個像素轉一個角度：影子離燈越遠越散
+      'fn lvis(k: i32, p: vec3f, n: vec3f, fc: vec2f) -> f32 {',
+      '  if (lx.l[k].y < .5) { return 1.; }',
+      '  let v = p + n * .035 - g.lp[k].xyz; let d = length(v); let l = v / max(d, .001);',
+      '  let u = normalize(cross(l, select(vec3f(0., 1., 0.), vec3f(1., 0., 0.), abs(l.y) > .9))); let w = cross(l, u);',
+      '  let z = cref(k, v) - .0007; let r = .018 + .012 * d; let a0 = ign(fc) * 6.2832; var s = 0.;',
+      '  for (var i = 0; i < 8; i++) { let a = a0 + f32(i) * 2.39996; let q = r * sqrt((f32(i) + .5) / 8.); s += textureSampleCompareLevel(cs, shSmp, v + u * cos(a) * q + w * sin(a) * q, k, z); }',
+      '  return s / 8.;',
+      '}'
+    ].join('\n');
+  }
+
+  function swap(src, a, b) { if (src.split(a).length !== 2) throw new Error('gpu3d-ultra：著色器找不到要換的段落：' + a.slice(0, 50)); return src.replace(a, function () { return b; }); }
+
+  /** 物件著色器：從 gpu3d 的原版改幾處。 */
+  function objectWgsl() {
+    var s = W.OBJECT, i = s.indexOf('fn shadowAt('), j = s.indexOf('fn bumpN(');
+    s = s.slice(0, i) + [
+      'fn shadowAt(wp: vec3f, n: vec3f, fc: vec2f) -> f32 {',
+      '  if (g.ex2.x <= 0.) { return 1.; }',
+      '  let s = g.sm * vec4f(wp + n * .035, 1.);',
+      '  let uv = vec2f(s.x * .5 + .5, .5 - s.y * .5);',
+      '  if (uv.x < 0. || uv.y < 0. || uv.x > 1. || uv.y > 1. || s.z > 1.) { return 1.; }',
+      '  let a0 = ign(fc) * 6.2832; let N = 1. / g.ex2.w; var zb = 0.; var nb = 0.;',
+      '  for (var i = 0; i < 8; i++) {',                              // 遮擋物平均有多遠
+      '    let a = a0 + f32(i) * 2.39996; let q = .008 * sqrt((f32(i) + .5) / 8.);',
+      '    let z = textureLoad(shTex, vec2i(clamp((uv + vec2f(cos(a), sin(a)) * q) * N, vec2f(0.), vec2f(N - 1.))), 0);',
+      '    if (z < s.z - .0008) { zb += z; nb += 1.; }',
+      '  }',
+      '  if (nb < .5) { return 1.; }',
+      '  let r = clamp((s.z - zb / nb) * .1, g.ex2.w * 1.2, .009); var v = 0.;',
+      '  for (var i = 0; i < 16; i++) { let a = a0 + f32(i) * 2.39996; let q = r * sqrt((f32(i) + .5) / 16.); v += textureSampleCompareLevel(shTex, shSmp, uv + vec2f(cos(a), sin(a)) * q, s.z - .0005); }',
+      '  return mix(1., v / 16., g.ex2.x);',
+      '}',
+      'fn ggx(N: vec3f, V: vec3f, l: vec3f, a: f32) -> f32 { let h = normalize(l + V); let nh = max(dot(N, h), 0.); let a2 = a * a; let q = nh * nh * (a2 - 1.) + 1.; let vh = max(dot(V, h), .1); return a2 / (12.6 * q * q * vh * vh * (a + .5)); }',
+      ''
+    ].join('\n') + s.slice(j);
+    s = swap(s, 'struct VI {', cubeWgsl(1, 0) + '\nstruct VI {');
+    s = swap(s, 'shadowAt(i.wp, N0 * select(1., .4, rel))', 'shadowAt(i.wp, N0, i.cp.xy)');
+    // 草葉的法線一律朝上，高過視線就會整段翻面，在眼睛的高度切出一道明暗硬邊：會隨風擺又朝上的，改成連續的翻法（擺幅借沒貼圖零件的 uv.x 帶過來：−1 減擺幅）
+    s = swap(s, '  if (back) { N = -N; }', '  if (back) { N = select(-N, normalize(N - 2. * dot(N, V) * V), i.uv.x < -1.001 && N.y > .5); }');
+    s = swap(s, 'o.uv = i.uv;', 'o.uv = i.uv - vec2f(select(0., fract(i.col.w), i.uv.x < -.5), 0.);');
+    // 表面細紋：同一張貼圖縮小 5.3 倍再疊一次，只在近處
+    s = swap(s, "  if (mi >= 240) {", [
+      '  let t1 = textureSample(sfTex, sfSmp, sq.zy * 5.3 + .37, sl); let t2 = textureSample(sfTex, sfSmp, sq.xz * 5.3 + .37, sl); let t3 = textureSample(sfTex, sfSmp, sq.xy * 5.3 + .37, sl);',
+      '  if (mi >= 240) {'].join('\n'));
+    s = swap(s, '    let gw = select(gr, R3 * gr, rel);', [
+      '    let fine = 1. - smoothstep(3., 11., dist);',
+      '    gr += ((vec3f(0., t1.w, t1.z) - vec3f(0., .502, .502)) * bw.x + (vec3f(t2.z, 0., t2.w) - vec3f(.502, 0., .502)) * bw.y + (vec3f(t3.z, t3.w, 0.) - vec3f(.502, .502, 0.)) * bw.z) * .55 * fine;',
+      '    let gw = gr;'].join('\n'));
+    s = swap(s, '    let gr = (vec3f(0., s1.w', '    var gr = (vec3f(0., s1.w');
+    s = swap(s, 'base = base * mix(1., clamp(st.x * 2., .15, 2.2)', 'base = base * mix(1., clamp((t1.r * bw.x + t2.r * bw.y + t3.r * bw.z) * 2., .4, 1.7), .5 * sp.y * (1. - smoothstep(3., 11., dist)) * (1. - select(0., tx.a, texd))) * mix(1., clamp(st.x * 2., .15, 2.2)');
+    // 點光源：乘上影子；霧面、紙、釉加一道有粗糙度的反光
+    s = swap(s, '    let att = fl * pow(clamp(1. - d / r, 0., 1.), 2.) / (1. + d * d * .15);\n    let l = L / max(d, .001);\n    if (d < r) {',
+      '    var att = fl * pow(clamp(1. - d / r, 0., 1.), 2.) / (1. + d * d * .15);\n    let l = L / max(d, .001);\n    if (d < r) {\n      att *= lvis(k, i.wp, N0, i.cp.xy);\n      if (mat == 0 || mat == 2) { gs += g.lc[k].rgb * att * max(dot(N, l), 0.) * ggx(N, V, l, ga); }');
+    s = swap(s, 'var pl = vec3f(0.); var ps = vec3f(0.); var ws = vec3f(0.);',
+      'var pl = vec3f(0.); var ps = vec3f(0.); var ws = vec3f(0.); var gs = vec3f(0.); let ga = clamp(select(.62, .3 + .55 * st.r + .1 * st.g, hasSf) - .22 * wetK, .16, .9); let gk = select(1., sp.w, hasSf);');
+    s = swap(s, '  if (wetK > 0.) {\n', '  if (scene) { c += gs * .5 * gk * (1. + F * 2.); }\n  if (wetK > 0.) {\n');
+    return s;
+  }
+
+  // 半解析度的兩件事共用：由深度還原世界座標
+  function postWgsl() {
+    return W.COMMON + '\n' + [
+      '@group(1) @binding(0) var dT: texture_depth_multisampled_2d;',
+      '@group(1) @binding(1) var aT: texture_2d<f32>;',
+      '@group(1) @binding(2) var bT: texture_2d<f32>;',
+      '@group(1) @binding(3) var hT: texture_2d<f32>;',
+      cubeWgsl(1, 4),
+      '@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f { return vec4f(f32(i32(i & 1u) * 4 - 1), f32(i32(i >> 1u) * 4 - 1), 0., 1.); }',
+      'const ZN = .1; const ZF = 220.;',
+      'fn rawz(c: vec2i) -> f32 { return textureLoad(dT, clamp(c, vec2i(0), vec2i(g.q.xy) - 1), 0); }',
+      'fn vz(d: f32) -> f32 { return ZN * ZF / (ZF - d * (ZF - ZN)); }',
+      'fn ray(px: vec2f) -> vec3f { let n = px / g.q.xy * 2. - 1.; return g.fwd.xyz + g.right.xyz * n.x * g.q.z * g.q.w - g.up.xyz * n.y * g.q.z; }',
+      'fn posAt(c: vec2i) -> vec3f { return g.cam.xyz + ray(vec2f(c) + .5) * vz(rawz(c)); }',
+      // ── 環境遮蔽＋間接光：rgb＝旁邊反彈過來的光、a＝還剩多少環境光
+      '@fragment fn occ(@builtin(position) fc: vec4f) -> @location(0) vec4f {',
+      '  let c = vec2i(fc.xy) * 2; let d0 = rawz(c); if (d0 >= .99999) { return vec4f(0., 0., 0., 1.); }',
+      '  let P = posAt(c); let z = vz(d0); if (z > 60.) { return vec4f(0., 0., 0., 1.); }',
+      '  let r1 = posAt(c + vec2i(2, 0)) - P; let l1 = P - posAt(c - vec2i(2, 0)); let u1 = posAt(c + vec2i(0, 2)) - P; let b1 = P - posAt(c - vec2i(0, 2));',
+      '  var N = normalize(cross(select(l1, r1, dot(r1, r1) < dot(l1, l1)), select(b1, u1, dot(u1, u1) < dot(b1, b1)))); if (dot(N, g.cam.xyz - P) < 0.) { N = -N; }',
+      '  let scale = g.q.y / (2. * g.q.z * z); let a0 = ign(fc.xy) * 6.2832; let j = ign(fc.xy + 71.3); var o = 0.; var il = vec3f(0.);',
+      '  for (var i = 0; i < 20; i++) {',
+      '    let t = (f32(i) + j) / 20.; let R = mix(.04, 1.5, t * t); let a = a0 + f32(i) * 2.39996;',
+      '    let sc = c + vec2i(vec2f(cos(a), sin(a)) * clamp(R * scale, 1.5, g.q.y * .3));',
+      '    if (any(sc < vec2i(0)) || any(sc >= vec2i(g.q.xy))) { continue; }',
+      '    let v = posAt(sc) - P; let d2 = dot(v, v); let l = sqrt(d2) + 1e-4; let cs1 = max(dot(v, N) / l - .07, 0.); let fall = clamp(1. - d2 / 3.2, 0., 1.);',
+      '    o += cs1 * fall * mix(1.25, .7, t); il += min(textureLoad(hT, sc, 0).rgb, vec3f(2.5)) * cs1 * fall;',
+      '  }',
+      '  let fade = 1. - smoothstep(35., 60., z);',
+      '  return vec4f(il / 20. * fade, 1. - fade * clamp(o / 20. * 2.1, 0., .92));',
+      '}',
+      // ── 體積光
+      'fn vn(p: vec3f) -> f32 { return n3(p) * .65 + n3(p * 2.3 + 4.1) * .35; }',
+      '@fragment fn vol(@builtin(position) fc: vec4f) -> @location(0) vec4f {',
+      '  let c = vec2i(fc.xy) * 2; let rd0 = ray(vec2f(c) + 1.); let rl = length(rd0); let rd = rd0 / rl;',
+      '  let D = min(vz(rawz(c)) * rl, lx.p.w); let j = ign(fc.xy + 13.7); var s = vec3f(0.); var pt = 0.; let tm = g.cam.w;',
+      '  let mu = dot(rd, g.key.xyz); let ph = .35 + 1.6 * pow(max(mu * .5 + .5, 0.), 6.); let KC = g.keyc.rgb * g.key.w * ph * .1;',
+      '  for (var i = 0; i < 26; i++) {',
+      '    let u = (f32(i) + j) / 26.; let t = D * u * (.35 + .65 * u); let dt = t - pt; pt = t; let p = g.cam.xyz + rd * t;',
+      '    let den = (.35 + 1.1 * exp(-max(p.y, 0.) * .55)) * (.25 + 1.5 * smoothstep(.3, .75, vn(p * vec3f(.42, .7, .42) + vec3f(tm * .07, -tm * .025, tm * .04)))) * exp(-t * g.fog.w);',
+      '    var q = vec3f(0.); let sp = g.sm * vec4f(p, 1.); let su = vec2f(sp.x * .5 + .5, .5 - sp.y * .5);',
+      '    if (g.ex2.x > 0. && all(su > vec2f(0.)) && all(su < vec2f(1.)) && sp.z < 1.) { q += KC * mix(1., textureSampleCompareLevel(shTex, shSmp, su, sp.z - .0006), g.ex2.x); }',
+      '    for (var k = 0; k < i32(g.fx.w); k++) {',
+      '      let v = g.lp[k].xyz - p; let d = length(v); let r = max(g.lp[k].w, .001) * 1.15; if (d > r) { continue; }',
+      '      let e = 1. - d / r; q += g.lc[k].rgb * flick(k) * e * e / (.35 + d * d * .6) * lvis1(k, p) * .42;',
+      '    }',
+      '    s += q * den * dt;',
+      '  }',
+      '  return vec4f(s * .032 * lx.p.x, 1.);',
+      '}',
+      // ── 看深度的模糊（兩張半解析度圖同時做）
+      'struct O2 { @location(0) a: vec4f, @location(1) b: vec4f };',
+      '@fragment fn blur(@builtin(position) fc: vec4f) -> O2 {',
+      '  let c = vec2i(fc.xy); let z0 = vz(rawz(c * 2)); var A = vec4f(0.); var B = vec4f(0.); var w = 0.; let m = vec2i(lx.q.xy) - 1;',
+      '  for (var y = -2; y <= 2; y++) { for (var x = -2; x <= 2; x++) {',
+      '    let q = clamp(c + vec2i(x, y), vec2i(0), m); let k = max(1. - abs(vz(rawz(q * 2)) - z0) / (.04 * z0 + .05), .0001);',
+      '    A += textureLoad(aT, q, 0) * k; B += textureLoad(bT, q, 0) * k; w += k;',
+      '  } }',
+      '  return O2(A / w, B / w);',
+      '}',
+      // ── 合回全解析度：放大時也看深度，邊緣才不會漏光
+      '@fragment fn merge(@builtin(position) fc: vec4f) -> @location(0) vec4f {',
+      '  let c = vec2i(fc.xy); let d = rawz(c); let z = vz(d); let h = (fc.xy - 1.) * .5; let b = vec2i(floor(h)); let f = fract(h); let m = vec2i(lx.q.xy) - 1;',
+      '  var A = vec4f(0.); var B = vec3f(0.); var w = 0.;',
+      '  for (var i = 0; i < 4; i++) {',
+      '    let o = vec2i(i & 1, i >> 1); let q = clamp(b + o, vec2i(0), m); let bl = mix(1. - f.x, f.x, f32(o.x)) * mix(1. - f.y, f.y, f32(o.y));',
+      '    let k = (bl + .02) * max(1. - abs(vz(rawz(q * 2)) - z) / (.05 * z + .05), .001); A += textureLoad(aT, q, 0) * k; B += textureLoad(bT, q, 0).rgb * k; w += k;',
+      '  }',
+      '  A /= w; B /= w; var x = textureLoad(hT, c, 0).rgb;',
+      '  if (d < .99999) {',
+      '    let keep = exp(-z * g.fog.w); let l = max(x.r, max(x.g, x.b));',                      // 霧遮住的地方、自己發光的東西不變暗
+      '    x *= 1. - (1. - A.a) * lx.p.y * keep * (1. - smoothstep(.35, 1.4, l));',
+      '    x += A.rgb * lx.p.z * keep * (x / max(l, .02) * .75 + .25);',
+      '  }',
+      '  return vec4f(min(x + B, vec3f(40.)), 1.);',
+      '}'
+    ].join('\n');
+  }
+
+  var CUBE_VS = 'struct M { m: mat4x4f }; @group(0) @binding(0) var<uniform> u: M; @vertex fn vs(@location(0) p: vec3f) -> @builtin(position) vec4f { return u.m * vec4f(p, 1.); }';
+
+  // ---------------- 管線（整個遊戲共用） ----------------
+  function setup(G) {
+    if (G.ultraReady) return G.ultraReady;
+    G.ultraReady = (async function () {
+      var d = G.device, F = GPUShaderStage.FRAGMENT, V = GPUShaderStage.VERTEX, fl = { sampleType: 'float' };
+      var cubeT = { sampleType: 'depth', viewDimension: 'cube-array' };
+      var lo = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: F, texture: cubeT }, { binding: 1, visibility: F, buffer: { type: 'uniform' } }] });
+      var lp = d.createBindGroupLayout({ entries: [
+        { binding: 0, visibility: F, texture: { sampleType: 'depth', multisampled: true } }, { binding: 1, visibility: F, texture: fl }, { binding: 2, visibility: F, texture: fl }, { binding: 3, visibility: F, texture: fl },
+        { binding: 4, visibility: F, texture: cubeT }, { binding: 5, visibility: F, buffer: { type: 'uniform' } }] });
+      var lc = d.createBindGroupLayout({ entries: [{ binding: 0, visibility: V, buffer: { type: 'uniform', hasDynamicOffset: true, minBindingSize: 64 } }] });
+      var mO = d.createShaderModule({ code: objectWgsl() }), mP = d.createShaderModule({ code: postWgsl() }), mC = d.createShaderModule({ code: CUBE_VS });
+      var pl = d.createPipelineLayout({ bindGroupLayouts: [G.layout, lp] });
+      function full(entry, fmts) {
+        return d.createRenderPipelineAsync({ layout: pl, vertex: { module: mP, entryPoint: 'vs' }, fragment: { module: mP, entryPoint: entry, targets: fmts.map(function (f) { return { format: f }; }) }, primitive: { topology: 'triangle-list' } });
+      }
+      var r = await Promise.all([
+        d.createRenderPipelineAsync({
+          layout: d.createPipelineLayout({ bindGroupLayouts: [G.layout, lo] }),
+          vertex: { module: mO, entryPoint: 'vs', buffers: [{ arrayStride: 48, attributes: G.shader.attrs }] },
+          fragment: { module: mO, entryPoint: 'fs', targets: [{ format: G.hdrFormat }], constants: { HDR: 1 } },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: { format: 'depth24plus', depthWriteEnabled: true, depthCompare: 'less' }, multisample: { count: gpu3d.SAMPLES }
+        }),
+        d.createRenderPipelineAsync({
+          layout: d.createPipelineLayout({ bindGroupLayouts: [lc] }),
+          vertex: { module: mC, entryPoint: 'vs', buffers: [{ arrayStride: 48, attributes: [G.shader.attrs[0]] }] },
+          primitive: { topology: 'triangle-list', cullMode: 'none' },
+          depthStencil: { format: DFMT, depthWriteEnabled: true, depthCompare: 'less', depthBias: 2, depthBiasSlopeScale: 2 }
+        }),
+        full('occ', [HALF]), full('vol', [HALF]), full('blur', [HALF, HALF]), full('merge', [G.hdrFormat])
+      ]);
+      return { lo: lo, lp: lp, lc: lc, obj: r[0], cube: r[1], occ: r[2], vol: r[3], blur: r[4], merge: r[5] };
+    })();
+    G.ultraReady.catch(function () { G.ultraReady = null; });
+    return G.ultraReady;
+  }
+
+  // 方塊六面：貼圖橫向、縱向（往下）對應的世界方向與正前方
+  var FACES = [[[0, 0, -1], [0, -1, 0], [1, 0, 0]], [[0, 0, 1], [0, -1, 0], [-1, 0, 0]], [[1, 0, 0], [0, 0, 1], [0, 1, 0]],
+    [[1, 0, 0], [0, 0, -1], [0, -1, 0]], [[1, 0, 0], [0, -1, 0], [0, 0, 1]], [[-1, 0, 0], [0, -1, 0], [0, 0, -1]]];
+  function faceMatrix(f, p, n, far) {
+    var A = far / (far - n), B = -far * n / (far - n), rows = [f[0], f[1].map(function (v) { return -v; }), f[2].map(function (v) { return v * A; }), f[2]], m = new Float32Array(16);
+    rows.forEach(function (r, i) { m[i] = r[0]; m[4 + i] = r[1]; m[8 + i] = r[2]; m[12 + i] = -(r[0] * p[0] + r[1] * p[1] + r[2] * p[2]) + (i === 2 ? B : 0); });
+    return m;
+  }
+
+  /** 照得到、會擋光的三角形（自發光的東西與水面不擋光）；一盞燈一份索引。 */
+  function casters(mesh, lights) {
+    var D = mesh.data, I = mesh.index, w = D.length / mesh.vertices, out = lights.map(function () { return []; }), n = lights.length;
+    for (var t = 0; t < I.length; t += 3) {
+      var a = I[t] * w, m = Math.floor(D[a + 9]);
+      if (m >= 240 || m % 8 === 3 || m % 8 === 7) continue;
+      var b = I[t + 1] * w, c = I[t + 2] * w;
+      for (var k = 0; k < n; k++) {
+        var L = lights[k]; if (L.noShadow) continue;
+        var r = L.radius, p = L.pos;
+        if (Math.min(D[a], D[b], D[c]) > p[0] + r || Math.max(D[a], D[b], D[c]) < p[0] - r || Math.min(D[a + 1], D[b + 1], D[c + 1]) > p[1] + r || Math.max(D[a + 1], D[b + 1], D[c + 1]) < p[1] - r || Math.min(D[a + 2], D[b + 2], D[c + 2]) > p[2] + r || Math.max(D[a + 2], D[b + 2], D[c + 2]) < p[2] - r) continue;
+        out[k].push(I[t], I[t + 1], I[t + 2]);
+      }
+    }
+    return out;
+  }
+
+  async function create(G, def, size) {
+    var CUBE = size || 1024, S = await setup(G), d = G.device, U = GPUTextureUsage, L = def.light || {};
+    var lights = (def.lights || []).slice(0, NL).map(function (l) { return { pos: l.pos, radius: l.radius || 5, near: l.near || 0.5, noShadow: l.noShadow }; });
+    var cube = d.createTexture({ size: [CUBE, CUBE, 6 * NL], format: DFMT, usage: U.TEXTURE_BINDING | U.RENDER_ATTACHMENT });
+    var cubeV = cube.createView({ dimension: 'cube-array' }), faces = [], k, i;
+    for (k = 0; k < lights.length * 6; k++) faces.push(cube.createView({ dimension: '2d', baseArrayLayer: k, arrayLayerCount: 1 }));
+    var mats = d.createBuffer({ size: 256 * 6 * NL, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST }), LX = new Float32Array(40);
+    lights.forEach(function (l, k) {
+      var far = l.radius * 1.2;
+      for (i = 0; i < 6; i++) d.queue.writeBuffer(mats, 256 * (k * 6 + i), faceMatrix(FACES[i], l.pos, l.near, far));
+      LX.set([l.near, l.noShadow ? 0 : 1, far, 0], k * 4);
+    });
+    LX.set([L.volume == null ? 1 : L.volume, L.shade == null ? 1 : L.shade, L.bounce == null ? 1 : L.bounce, 48], 32);
+    var ubo = d.createBuffer({ size: 160, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST });
+    d.queue.writeBuffer(ubo, 0, LX);
+    var matBind = d.createBindGroup({ layout: S.lc, entries: [{ binding: 0, resource: { buffer: mats, size: 64 } }] });
+    var objBind = d.createBindGroup({ layout: S.lo, entries: [{ binding: 0, resource: cubeV }, { binding: 1, resource: { buffer: ubo } }] });
+    var sets = new Map(), key = '', post = null;
+
+    return {
+      obj: S.obj, objBind: objBind,
+      track: function (gm, built) {
+        sets.set(gm.id, casters(built, lights).map(function (ix) {
+          if (!ix.length) return null;
+          var data = new Uint32Array(ix), b = d.createBuffer({ size: data.byteLength, usage: GPUBufferUsage.INDEX | GPUBufferUsage.COPY_DST });
+          d.queue.writeBuffer(b, 0, data); return { buf: b, n: data.length };
+        }));
+      },
+      /** 每盞燈的投影貼圖；網格沒變就不重畫。 */
+      shadows: function (enc, meshes) {
+        var nk = meshes.map(function (m) { return m.id; }).join(','); if (nk === key) return; key = nk;
+        lights.forEach(function (l, k) {
+          for (var i = 0; i < 6; i++) {
+            var p = enc.beginRenderPass({ colorAttachments: [], depthStencilAttachment: { view: faces[k * 6 + i], depthLoadOp: 'clear', depthStoreOp: 'store', depthClearValue: 1 } });
+            p.setPipeline(S.cube); p.setBindGroup(0, matBind, [256 * (k * 6 + i)]);
+            meshes.forEach(function (m) { var q = (sets.get(m.id) || [])[k]; if (!q) return; p.setVertexBuffer(0, m.vbuf); p.setIndexBuffer(q.buf, 'uint32'); p.drawIndexed(q.n); });
+            p.end();
+          }
+        });
+      },
+      /** 畫布換尺寸時由 target 呼叫；回傳合成要讀的那張。 */
+      resize: function (T, w, h) {
+        if (post) post.drop();
+        var hw = Math.max(1, w >> 1), hh = Math.max(1, h >> 1), us = U.RENDER_ATTACHMENT | U.TEXTURE_BINDING;
+        var tx = [0, 1, 2, 3].map(function () { return d.createTexture({ size: [hw, hh], format: HALF, usage: us }); });
+        var out = d.createTexture({ size: [w, h], format: G.hdrFormat, usage: us }), v = tx.map(function (t) { return t.createView(); }), blank = G.blank.createView(), dv = T.depth.createView();
+        LX[36] = hw; LX[37] = hh; d.queue.writeBuffer(ubo, 0, LX);
+        function bind(a, b, c) { return d.createBindGroup({ layout: S.lp, entries: [{ binding: 0, resource: dv }, { binding: 1, resource: a }, { binding: 2, resource: b }, { binding: 3, resource: c }, { binding: 4, resource: cubeV }, { binding: 5, resource: { buffer: ubo } }] }); }
+        post = { v: v, out: out.createView(), b0: bind(blank, blank, T.hdrView), b1: bind(v[0], v[1], blank), b2: bind(v[2], v[3], T.hdrView), drop: function () { tx.forEach(function (t) { t.destroy(); }); out.destroy(); } };
+        return post.out;
+      },
+      post: function (enc, B) {
+        function full(views, pipe, b) {
+          var q = enc.beginRenderPass({ colorAttachments: views.map(function (v) { return { view: v, loadOp: 'clear', storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }; }) });
+          q.setPipeline(pipe); q.setBindGroup(0, B.bind); q.setBindGroup(1, b); q.draw(3); q.end();
+        }
+        full([post.v[0]], S.occ, post.b0); full([post.v[1]], S.vol, post.b0); full([post.v[2], post.v[3]], S.blur, post.b1); full([post.out], S.merge, post.b2);
+      },
+      destroy: function () {
+        cube.destroy(); mats.destroy(); ubo.destroy(); if (post) post.drop();
+        sets.forEach(function (a) { a.forEach(function (q) { if (q) q.buf.destroy(); }); });
+      }
+    };
+  }
+
+  return { create: create, setup: setup, objectWgsl: objectWgsl };
+});
+
+;
 /* src/art/gpu3d.js */
 /*
  * art/gpu3d.js — WebGPU 小引擎（原生 WebGPU、WGSL，不用任何引擎）
@@ -2190,11 +2499,14 @@ UW.define('art/gpu3d', ['systems/motion', 'art/mesh'], function (motion, M) {
     return available();
   }
 
+  /** 畫質選「極致」：請瀏覽器給獨立顯示卡（雙顯卡的筆電）。 */
+  function wantsPower() { return UW.has('core/state') && UW.require('core/state').get().meta.settings.quality === 'ultra'; }
+
   function setup() {
     if (shared) return shared;
     shared = (async function () {
       if (!supported()) throw new Error('no WebGPU');
-      var adapter = await navigator.gpu.requestAdapter({ powerPreference: 'low-power' });
+      var adapter = await navigator.gpu.requestAdapter({ powerPreference: wantsPower() ? 'high-performance' : 'low-power' });
       if (!adapter) throw new Error('no adapter');
       // 場景的 HDR 貼圖：有 rg11b10 就用（記憶體是 rgba16float 的一半，手機省頻寬）
       var small = adapter.features.has('rg11b10ufloat-renderable');
@@ -2330,7 +2642,7 @@ UW.define('art/gpu3d', ['systems/motion', 'art/mesh'], function (motion, M) {
 
   // ---------------- 引擎層 ----------------
   /** transparent＝背景透明（文物快照用；畫布用 premultiplied alpha）。scene＝場景：先畫到 HDR 貼圖再做泛光與調色（要先 await setupScene）。 */
-  function target(G, canvas, transparent, scene) {
+  function target(G, canvas, transparent, scene, ultra) {                         // ultra＝art/gpu3d-ultra 的 create()：深度圖要留著給後製讀
     var ctx = canvas.getContext('webgpu');
     if (!ctx) throw new Error('no webgpu context');
     ctx.configure({ device: G.device, format: G.format, alphaMode: transparent ? 'premultiplied' : 'opaque' });
@@ -2345,8 +2657,9 @@ UW.define('art/gpu3d', ['systems/motion', 'art/mesh'], function (motion, M) {
       T.hdrView = T.hdr.createView(); T.mips = [];
       for (var k = 0; k < n; k++) T.mips.push(T.bloom.createView({ baseMipLevel: k, mipLevelCount: 1 }));
       var one = function (v) { return d.createBindGroup({ layout: S.l1, entries: [{ binding: 0, resource: G.sampler }, { binding: 1, resource: v }] }); };
-      T.from = [one(T.hdrView)].concat(T.mips.map(one));                    // from[0]＝原圖、from[k+1]＝第 k 層
-      T.compBind = d.createBindGroup({ layout: S.l2, entries: [{ binding: 0, resource: G.sampler }, { binding: 1, resource: T.hdrView }, { binding: 2, resource: T.mips[0] }] });
+      T.src = ultra ? ultra.resize(T, w, h) : T.hdrView;                      // 極致：遮蔽、體積光合進來之後的圖
+      T.from = [one(T.src)].concat(T.mips.map(one));                    // from[0]＝原圖、from[k+1]＝第 k 層
+      T.compBind = d.createBindGroup({ layout: S.l2, entries: [{ binding: 0, resource: G.sampler }, { binding: 1, resource: T.src }, { binding: 2, resource: T.mips[0] }] });
     }
     function drop() { ['color', 'depth', 'hdr', 'bloom', 'rf', 'rfColor', 'rfDepth'].forEach(function (k) { if (T[k]) T[k].destroy(); T[k] = null; }); }
     T.resize = function (w, h) {
@@ -2354,14 +2667,14 @@ UW.define('art/gpu3d', ['systems/motion', 'art/mesh'], function (motion, M) {
       if (w === T.w && h === T.h) return;
       canvas.width = w; canvas.height = h; T.w = w; T.h = h;
       drop();
-      if (scene) makePost(w, h);
       T.color = G.device.createTexture({ size: [w, h], sampleCount: SAMPLES, format: fmt, usage: GPUTextureUsage.RENDER_ATTACHMENT });
-      T.depth = G.device.createTexture({ size: [w, h], sampleCount: SAMPLES, format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT });
+      T.depth = G.device.createTexture({ size: [w, h], sampleCount: SAMPLES, format: 'depth24plus', usage: GPUTextureUsage.RENDER_ATTACHMENT | (ultra ? GPUTextureUsage.TEXTURE_BINDING : 0) });
+      if (scene) makePost(w, h);
     };
     /** 倒影用的小畫布（有水面的場景第一次畫的時候才建）：長寬各 REFLECT 倍。 */
     T.mirror = function () {
       if (T.rf) return;
-      var d = G.device, U = GPUTextureUsage, s = [Math.max(1, Math.round(T.w * REFLECT)), Math.max(1, Math.round(T.h * REFLECT))];
+      var d = G.device, U = GPUTextureUsage, k = ultra ? 0.7 : REFLECT, s = [Math.max(1, Math.round(T.w * k)), Math.max(1, Math.round(T.h * k))];
       T.rf = d.createTexture({ size: s, format: fmt, usage: U.RENDER_ATTACHMENT | U.TEXTURE_BINDING }); T.rfView = T.rf.createView(); T.rfSize = s;
       T.rfColor = d.createTexture({ size: s, sampleCount: SAMPLES, format: fmt, usage: U.RENDER_ATTACHMENT });
       T.rfDepth = d.createTexture({ size: s, sampleCount: SAMPLES, format: 'depth24plus', usage: U.RENDER_ATTACHMENT });
@@ -2588,7 +2901,7 @@ UW.define('art/gpu3d', ['systems/motion', 'art/mesh'], function (motion, M) {
     if (T.scene && U[U_WA + 1] > 0 && seesWater(U)) {
       var fresh = !T.rf; T.mirror(); B.mirror(T.rfView);
       T.rfAge = (T.rfAge || 0) + 1;                                       // thrift：水面每兩格、地面每三格重算一次倒影
-      again = fresh || !(opts && opts.thrift) || T.rfAge >= (U[U_WA + 3] > 1.5 ? 3 : 2);
+      again = fresh || !(opts && opts.thrift) || !!opts.ultra || T.rfAge >= (U[U_WA + 3] > 1.5 ? 3 : 2);
       if (again) T.rfAge = 0;
       if (again) { U.set(U.subarray(U_RIGHT, U_RIGHT + 3), U_WR); U.set(U.subarray(U_UP, U_UP + 3), U_WR + 4); U.set(U.subarray(U_FWD, U_FWD + 3), U_WR + 8); }
     } else T.rfAge = 9;
@@ -2617,14 +2930,17 @@ UW.define('art/gpu3d', ['systems/motion', 'art/mesh'], function (motion, M) {
       meshes.forEach(function (m) { if (m.rbuf && !m.rcount) return; rp.setVertexBuffer(0, m.vbuf); rp.setIndexBuffer(m.rbuf || m.ibuf, 'uint32'); rp.drawIndexed(m.rbuf ? m.rcount : m.count); });
       rp.setPipeline(G.scene.bg); rp.draw(3); rp.end();
     }
+    var X = T.scene && opts && opts.ultra;
+    if (X) X.shadows(enc, meshes);
     var S = T.scene ? G.scene : null, out = T.ctx.getCurrentTexture().createView();
     var pass = enc.beginRenderPass({
       colorAttachments: [{ view: T.color.createView(), resolveTarget: S ? T.hdrView : out, loadOp: 'clear', storeOp: 'discard', clearValue: { r: 0, g: 0, b: 0, a: clear ? 0 : 1 } }],
-      depthStencilAttachment: { view: T.depth.createView(), depthLoadOp: 'clear', depthStoreOp: 'discard', depthClearValue: 1 }
+      depthStencilAttachment: { view: T.depth.createView(), depthLoadOp: 'clear', depthStoreOp: X ? 'store' : 'discard', depthClearValue: 1 }
     });
     pass.setBindGroup(0, B.bind);
     if (!clear && !S) { pass.setPipeline(G.bgPipe); pass.draw(3); }
-    pass.setPipeline(S ? S.obj : G.objPipe);
+    pass.setPipeline(X ? X.obj : S ? S.obj : G.objPipe);
+    if (X) pass.setBindGroup(1, X.objBind);
     meshes.forEach(function (m) {
       pass.setVertexBuffer(0, m.vbuf); pass.setIndexBuffer(m.ibuf, 'uint32');
       pass.drawIndexed(m.count);
@@ -2636,6 +2952,7 @@ UW.define('art/gpu3d', ['systems/motion', 'art/mesh'], function (motion, M) {
       pass.draw(4, pts.count);
     }
     pass.end();
+    if (X) X.post(enc, B);
     if (S) {
       var full = function (view, load, pipe, binds) {
         var q = enc.beginRenderPass({ colorAttachments: [{ view: view, loadOp: load, storeOp: 'store', clearValue: { r: 0, g: 0, b: 0, a: 1 } }] });
@@ -2791,7 +3108,8 @@ UW.define('art/gpu3d', ['systems/motion', 'art/mesh'], function (motion, M) {
     setup: setup, setupScene: setupScene, MAX_LIGHTS: MAX_LIGHTS, target: target, mesh: mesh, binding: binding, particles: particles, surfaces: surfaces,
     uniforms: uniforms, lightExtras: lightExtras, camera: camera, draw: draw, project: project, shadowFit: shadowFit,
     U: { P: U_P, MODEL: U_MODEL, CAM: U_CAM, RIGHT: U_RIGHT, UP: U_UP, FWD: U_FWD, FOG: U_FOG, KEY: U_KEY, KEYC: U_KEYC, LP: U_LP, LC: U_LC, SKY: U_SKY, EX: U_EX, SM: U_SM, EX2: U_EX2, EX3: U_EX3, FX: U_FX, GS: U_GS, GH: U_GH, FY: U_FY, HC: U_HC, WA: U_WA },
-    mat: { mul: mul, trs: trs, rotX: rotX, rotY: rotY }
+    mat: { mul: mul, trs: trs, rotX: rotX, rotY: rotY },
+    SAMPLES: SAMPLES, wgsl: { COMMON: COMMON, OBJECT: OBJECT }                        // art/gpu3d-ultra 拿去改寫
   };
 });
 
@@ -3452,13 +3770,30 @@ UW.define('art/mesh', [], function () {
     return errs;
   }
 
-  return {
+  /** 給場景 build 用的工具組。極致：圓的東西（10 邊以上；更少邊的多半是故意的方形、六角）多切五成；其他畫質＝原樣。 */
+  var fineKit = null;
+  function kit(lv) {
+    if (lv !== 'ultra') return api;
+    if (fineKit) return fineKit;
+    function f(n) { return typeof n === 'number' && n >= 10 && n < 48 ? Math.round(n * 1.5) : n; }
+    return (fineKit = Object.assign({}, api, {
+      fine: true,                                                           // 建材看這個決定要不要再細一級（例如 sculpt 的彼岸花）
+      lathe: function (p, n, o) { return lathe(p, f(n), o); },
+      cylinder: function (r, h, n, r2) { return cylinder(r, h, f(n), r2); },
+      sphere: function (r, a, b) { return a >= 10 ? sphere(r, f(a), Math.round(b * 1.5)) : sphere(r, a, b); },
+      torus: function (a, b, n, k, arc) { return torus(a, b, f(n), k >= 5 ? Math.round(k * 1.4) : k, arc); }
+    }));
+  }
+
+  var api = {
+    kit: kit,
     MAT: MAT, WATER: WATER, TAU: TAU, SURFACES: SURFACES, SURF: SURF,
     Part: Part, lathe: lathe, sphere: sphere, cylinder: cylinder, torus: torus, icosphere: icosphere,
     box: box, tube: tube, extrude: extrude, sheet: sheet, circle: circle, squareLoop: squareLoop,
     earcut: earcut, build: build, validate: validate, MAX_VERTICES: MAX_VERTICES,
     hex: hex, rng: rng, noise: vnoise, fbm: fbm
   };
+  return api;
 });
 
 ;
@@ -3946,6 +4281,8 @@ UW.define('art/renderer', ['systems/motion', 'art/effects', 'core/events'], func
  *     hotspots: { <id>: { p:[x,y,z], r } },       // 熱點的 3D 位置與半徑（世界單位）；id 要跟內容資料一致
  *     particles: [{ kind:'paper'|'wisp'|'petal'|'mist'|'smoke'|'shaft'|'fall'|'shade'|'ghost'|'flame'|'joss', count, min:[x,y,z], max:[x,y,z] }],   // mist＝貼地緩慢橫移的大片霧帶；smoke＝從 min.y 往上飄到 max.y 的香煙；shaft＝從 max.y 斜照到 min.y 的光束；fall＝瀑布水絲（從 max.y 往下沖到 min.y，亮度跟 light.shafts）；shade＝緩慢橫越區域的暗人影、ghost＝淡光的魂（站在 min.y、身高＝max.y − min.y）
  *     build(M, P, Q) → [零件…],                   // 同文物模型，用 art/mesh 建；Q＝畫質（Q.pick(低, 中, 高)，見 systems/quality）
+ *     ultra?: { light?, lights?, particles? }：「極致」畫質另外疊上去的（燈連同原本的最多 8 盞）；模型的部分寫在場景的 lavish()（Q.detail > 2）
+ *     light.volume?／shade?／bounce?、lights[i].near?／noShadow?：只有「極致」畫質用，見 art/gpu3d-ultra
  *     vertexBudget?,                              // 高畫質的頂點上限（預設 art/mesh 的 MAX_VERTICES＝15 萬；鬼門關放寬到 30 萬）
  *     extras?: [{ when: 條件, build(M, P) → [零件…] }],   // 依劇情才出現的東西（人物到場、玉珮浮現）；每幀判斷條件
  *     texture?(ctx, s, P, D)                      // 一張 s×s 的貼圖集（匾額、告示…），零件用 .uvRect() 取其中一塊
@@ -3962,8 +4299,8 @@ UW.define('art/renderer', ['systems/motion', 'art/effects', 'core/events'], func
  */
 UW.define('art/renderer3d', [
   'systems/motion', 'art/mesh', 'art/palette', 'art/draw', 'art/gpu3d', 'art/renderer', 'core/worlds',
-  'core/state', 'core/conditions', 'core/events', 'systems/quality', 'systems/compare', 'art/backdrop'
-], function (motion, M, P, D, gpu3d, renderer2d, worlds, store, cond, events, quality, compare, backdrop) {
+  'core/state', 'core/conditions', 'core/events', 'systems/quality', 'systems/compare', 'art/backdrop', 'art/gpu3d-ultra'
+], function (motion, M, P, D, gpu3d, renderer2d, worlds, store, cond, events, quality, compare, backdrop, ultra) {
   'use strict';
 
   var DRAG_PX = 8;
@@ -3973,15 +4310,23 @@ UW.define('art/renderer3d', [
   function buildMesh(def, lv) {
     lv = lv || 'high';
     var k = def.id + (def.variant || '') + '@' + lv;
-    if (!meshCache[k]) meshCache[k] = M.build(def.build(M, P, quality.forBuild(lv)));
+    if (!meshCache[k]) meshCache[k] = M.build(def.build(M.kit(lv), P, quality.forBuild(lv)));
     return meshCache[k];
   }
   /** 依劇情出現的網格：[{ when, mesh }]。 */
   function buildExtras(def, lv) {
     lv = lv || 'high';
     var k = def.id + (def.variant || '') + '#extras@' + lv;
-    if (!meshCache[k]) meshCache[k] = (def.extras || []).map(function (x) { return { when: x.when, mesh: M.build(x.build(M, P, quality.forBuild(lv))) }; });
+    if (!meshCache[k]) meshCache[k] = (def.extras || []).map(function (x) { return { when: x.when, mesh: M.build(x.build(M.kit(lv), P, quality.forBuild(lv))) }; });
     return meshCache[k];
+  }
+
+  /** 極致：把場景的 ultra 欄位（多幾盞燈、光影微調、粒子）疊上去。 */
+  function lavishDef(def) {
+    var u = def.ultra || {};
+    return Object.assign({}, def, { light: Object.assign({}, def.light, u.light), lights: (def.lights || []).concat(u.lights || []), particles: (def.particles || []).map(function (p) {
+      return /^(flame|ghost|shade|shaft)$/.test(p.kind) ? Object.assign({}, p, { count: p.count / quality.preset('ultra').particles }) : p;      // 鬼火、人影多了會搶戲：數量維持不變
+    }).concat(u.particles || []) });
   }
 
   async function create3d(host, def, opts) {
@@ -3989,11 +4334,13 @@ UW.define('art/renderer3d', [
     var G = await gpu3d.setup();
     await gpu3d.setupScene(G);
     var lv = quality.level();                                             // 畫質：解析度、粒子、模型精細度
+    if (lv === 'ultra') def = lavishDef(def);
+    var X = lv === 'ultra' ? await ultra.create(G, def, quality.preset(lv).cube) : null;           // 極致畫質的光影
     var built = buildMesh(def, lv);
     var canvas = document.createElement('canvas');
     canvas.className = 'scene-canvas scene-3d';
     canvas.setAttribute('aria-hidden', 'true');
-    var T = gpu3d.target(G, canvas, false, true);
+    var T = gpu3d.target(G, canvas, false, true, X);
     var tex = null;
     if (def.texture) {
       tex = document.createElement('canvas');
@@ -4005,13 +4352,14 @@ UW.define('art/renderer3d', [
     var B = gpu3d.binding(G, tex, { shadow: quality.preset(lv).shadow });
     var LT = def.light || {}, WT = LT.water || (LT.mirror && { y: LT.mirror.y || 0, back: LT.mirror.back, ground: true });                               // 有水面：網格另外挑出照得進水裡的部分
     var gm = gpu3d.mesh(G, built, WT);
-    var extras = buildExtras(def, lv).map(function (x) { return { when: x.when, gm: gpu3d.mesh(G, x.mesh, WT) }; });
+    if (X) X.track(gm, built);
+    var extras = buildExtras(def, lv).map(function (x) { var e = { when: x.when, gm: gpu3d.mesh(G, x.mesh, WT) }; if (X) X.track(e.gm, x.mesh); return e; });
     function makeParticles() { return gpu3d.particles(G, def.particles, motion.particleScale() * quality.preset(lv).particles); }
     var pts = makeParticles();
     /** 畫質改了：換網格、粒子、解析度（不必重進場景）。 */
     function applyQuality() {
       var nl = quality.level();
-      if (nl === lv) return;
+      if (nl === lv || nl === 'ultra' || lv === 'ultra') return;           // 進出「極致」要整個重建：create() 會處理
       lv = nl;
       gm.destroy(); gm = gpu3d.mesh(G, buildMesh(def, lv), WT);
       extras.forEach(function (x) { x.gm.destroy(); });
@@ -4054,7 +4402,7 @@ UW.define('art/renderer3d', [
     var GD = Object.assign({ shadows: [0.9, 1, 1.06], highs: [1.05, 1, 0.94], contrast: 0.35, sat: 1.16, black: 0.025, vignette: 0.5, exposure: 1.08, grain: 0.028 }, L.grade || {});
     function fitFx() {
       var pr = quality.preset(lv);
-      U.set([L.halo == null ? 0.75 : L.halo, pr.surface ? (L.flow == null ? 0.8 : L.flow) : 0, L.bloom == null ? 0.16 : L.bloom, Math.min(gpu3d.MAX_LIGHTS, (def.lights || []).length)], UI.FX);
+      U.set([(L.halo == null ? 0.75 : L.halo) * (X ? 0.55 : 1), pr.surface ? (L.flow == null ? 0.8 : L.flow) : 0, L.bloom == null ? 0.16 : L.bloom, Math.min(gpu3d.MAX_LIGHTS, (def.lights || []).length)], UI.FX);
       if (L.water || L.mirror) U[UI.WA + 1] = pr.surface && (L.water || quality.mirror()) ? 1 : 0;                       // 低畫質不畫倒影，水面只反射天光、月亮和燈
     }
     fitFx();
@@ -4105,7 +4453,7 @@ UW.define('art/renderer3d', [
     function resize() {
       var rect = host.getBoundingClientRect();
       v.cssW = Math.max(1, rect.width); v.cssH = Math.max(1, rect.height);
-      var dpr = Math.min(window.devicePixelRatio || 1, quality.res(lv));   // 全螢幕 MSAA：解析度上限依畫質（高 1.5x、中 1.4x、低 0.85x；自動時跑太慢會再往下調）
+      var dpr = Math.min(X ? 9 : window.devicePixelRatio || 1, quality.res(lv, v.cssW * v.cssH));   // 全螢幕 MSAA：解析度上限依畫質（高 1.5x、中 1.4x、低 0.85x；自動時跑太慢會再往下調）
       canvas.style.width = v.cssW + 'px'; canvas.style.height = v.cssH + 'px';
       T.resize(v.cssW * dpr, v.cssH * dpr);
       v.aspect = v.cssW / v.cssH;
@@ -4144,7 +4492,7 @@ UW.define('art/renderer3d', [
       U[UI.P + 3] = lv === 'full' ? 1 : (lv === 'reduced' ? 0.4 : 0);
       var st = store.get(), list = [gm];
       extras.forEach(function (x) { if (cond.test(x.when, st)) list.push(x.gm); });
-      gpu3d.draw(G, T, B, U, list, pts, { thrift: true });
+      gpu3d.draw(G, T, B, U, list, pts, { thrift: true, ultra: X });
       dirty = false;
       var key = eye.join(',') + at.join(',') + v.cssW + 'x' + v.cssH;
       if (key !== lastKey) { lastKey = key; notify(); }
@@ -4205,7 +4553,7 @@ UW.define('art/renderer3d', [
       if (pace.n < 60) return;
       var avg = pace.ms / pace.n;
       pace.n = pace.ms = 0;
-      if (avg > 37 && quality.stepDown()) { pace.skip = 60; if (quality.level() !== lv) applyQuality(); else { fitFx(); resize(); } }
+      if (avg > quality.slow() && quality.stepDown()) { pace.skip = 60; if (quality.level() !== lv) applyQuality(); else { fitFx(); resize(); } }
     }
 
     function notify() { listeners.forEach(function (fn) { fn(api); }); }
@@ -4319,6 +4667,8 @@ UW.define('art/renderer3d', [
       canWalk: function () { return true; },
       isFree: function () { return f.on; },
       setFree: setFree,
+      pose: function () { return [f.x, f.z, f.yaw, f.pitch]; },
+      ultra: !!X,
       /** 是否為滑鼠鎖定式操作（有滑鼠的裝置）；pointerLocked() ＝ 目前游標已鎖定。 */
       mouseLook: function () { return fine; },
       pointerLocked: locked,
@@ -4351,6 +4701,7 @@ UW.define('art/renderer3d', [
         if (ro) ro.observe(host); else window.addEventListener('resize', resize);
         resize();
         if (opts.free) setFree(true);
+        if (opts.pose && f.on) { f.x = opts.pose[0]; f.z = opts.pose[1]; f.yaw = opts.pose[2]; f.pitch = opts.pose[3]; }      // 換畫質重建：站在原地
         render();
         raf = requestAnimationFrame(frame);
       },
@@ -4373,7 +4724,7 @@ UW.define('art/renderer3d', [
         if (ro) ro.disconnect(); else window.removeEventListener('resize', resize);
         host.classList.remove('is-free');
         canvas.remove(); stick.remove();
-        T.destroy(); B.destroy(); gm.destroy(); if (pts) pts.destroy();
+        T.destroy(); B.destroy(); if (X) X.destroy(); gm.destroy(); if (pts) pts.destroy();
         extras.forEach(function (x) { x.gm.destroy(); });
         if (typeof offState === 'function') offState();
         listeners = [];
@@ -4414,21 +4765,33 @@ UW.define('art/renderer3d', [
       },
       onChange: function (fn) { listeners.push(fn); },
       wasDrag: function () { return cur.wasDrag(); },
-      destroy: function () { dead = true; offLost(); cur.destroy(); listeners = []; }
+      destroy: function () { dead = true; offLost(); if (typeof offQ === 'function') offQ(); cur.destroy(); listeners = []; }
     };
 
-    var def = worlds.scene3d(sceneId), offLost = function () {}, retries = 3;
+    var def = gpu3d.supported() && worlds.scene3d(sceneId), offLost = function () {}, retries = 3;
     /** 顯示卡被收回（手機切到背景回來）：先退回 2D 底圖，畫面看得到時重建 3D。 */
     function lost() {
       if (dead) return;
       if (mode3d) { cur.destroy(); cur = renderer2d.create(host, flat); mode3d = false; cur.onChange(notify); host.classList.remove('is-3d'); notify(); }
       if (retries-- <= 0) return;
-      (function again() { if (dead) return; if (document.hidden) document.addEventListener('visibilitychange', again, { once: true }); else setTimeout(load3d, 300); })();
+      (function again() { if (dead) return; if (document.hidden) document.addEventListener('visibilitychange', again, { once: true }); else setTimeout(function () { load3d(); }, 300); })();
     }
-    function load3d() {
+    /** 進出「極致」：繪圖流程不一樣，先放底圖、整個重建，玩家站在原地。 */
+    var gen = 0, busy = false, offQ = def && events.on('state:changed', function (c) {
+      if (!c || c.action.type !== 'settings/set' || c.action.key !== 'quality') return;
+      if (!mode3d) { retries = 3; if (!busy) load3d(); return; }                                 // 顯示卡撐不住退回底圖後，改畫質就再試一次
+      if (cur.ultra === (quality.level() === 'ultra')) return;
+      var o = { free: cur.isFree(), pose: cur.pose() };
+      offLost(); cur.destroy(); cur = renderer2d.create(host, flat); mode3d = false; cur.onChange(notify); host.classList.remove('is-3d'); notify();
+      load3d(o);
+    });
+    function load3d(at) {
       if (dead) return;
-      create3d(host, def, opts).then(function (v) {
-        if (dead) { v.destroy(); return; }
+      var my = ++gen; busy = true;
+      create3d(host, def, at ? Object.assign({}, opts, at) : opts).then(function (v) {
+        if (dead || my !== gen) { v.destroy(); return; }
+        busy = false;
+        if (v.ultra !== (quality.level() === 'ultra')) { v.destroy(); load3d(at); return; }      // 建到一半又改了畫質
         cur.destroy();
         cur = v; mode3d = true;
         v.onChange(notify);
@@ -4437,10 +4800,11 @@ UW.define('art/renderer3d', [
         host.classList.add('is-3d');
         notify();
       }).catch(function (e) {
+        if (my === gen) busy = false;
         if (window.console) console.warn('[3D] 場景改用 2D：', e && e.message);
       });
     }
-    if (def && gpu3d.supported()) load3d();
+    if (def) load3d();
     return api;
   }
 
@@ -4582,6 +4946,8 @@ UW.define('content/strings', [], function () {
     'settings.quality.low': '低',
     'settings.quality.medium': '中',
     'settings.quality.high': '高',
+    'settings.quality.ultra': '極致',
+    'settings.quality.ultra.hint': '給有獨立顯示卡的電腦：燈籠會投影、霧裡有光束、模型最精細。進場景要多等幾秒；跑不順時會自動降低解析度。手機請不要選。',
     'settings.quality.hint': '只影響 3D 場景：解析度、粒子與模型精細度。手機卡頓就調低。',
     'settings.quality.autoIs': '自動判斷為「{level}」',
     'settings.lookSens': '滑鼠靈敏度',
@@ -5100,7 +5466,7 @@ UW.define('core/save', ['core/state', 'core/events', 'systems/preview'], functio
  *   },
  *   meta: {                  // 跨輪保存；重新開始不清
  *     endingsSeen[], titles[], codexGold,
- *     settings{ motion: 'auto'|'full'|'reduced'|'off', sound: bool, volume: 0..1, lookSens: 0.25..5（滑鼠靈敏度倍率）, quality: 'auto'|'low'|'medium'|'high'（畫質）, view: 'auto'|'2d', fullscreen: bool（全螢幕，預設開） }
+ *     settings{ motion: 'auto'|'full'|'reduced'|'off', sound: bool, volume: 0..1, lookSens: 0.25..5（滑鼠靈敏度倍率）, quality: 'auto'|'low'|'medium'|'high'|'ultra'（畫質）, view: 'auto'|'2d', fullscreen: bool（全螢幕，預設開） }
  *   }
  * }
  */
@@ -6725,15 +7091,18 @@ UW.define('systems/puzzles', [
 /*
  * systems/quality.js — 畫質（3D 場景的解析度、粒子數、模型精細度）的唯一開關
  *
- * 設定值 settings.quality：'auto' | 'low' | 'medium' | 'high'（預設 auto）
- * 實際等級 level()：'low' | 'medium' | 'high'。auto 依裝置猜：
+ * 設定值 settings.quality：'auto' | 'low' | 'medium' | 'high' | 'ultra'（預設 auto）
+ * 實際等級 level()：'low' | 'medium' | 'high' | 'ultra'。auto 依裝置猜：
  *   觸控為主而且記憶體 ≤ 4GB 或核心 ≤ 4 → low；其他觸控裝置 → medium；有滑鼠的電腦 → high。
+ *   'ultra'（極致，2026-12-25）只由玩家自己選：給有獨立顯示卡的電腦，另走 art/gpu3d-ultra 的繪圖流程；自動永遠不會選它。
  *
  * 每一級的設定（PRESET）：
  *   res        3D 畫布解析度倍率上限（裝置像素比與它取小的；低畫質會低於 1，畫面稍糊但快很多）
  *   particles  粒子數量倍率（再乘上 motion.particleScale()）
- *   detail     模型精細度 0／1／2：3D 場景的 build(M, P, Q) 用 Q.pick(低, 中, 高) 挑數量、段數
+ *   detail     模型精細度 0／1／2／3：3D 場景的 build(M, P, Q) 用 Q.pick(低, 中, 高[, 極致]) 挑數量、段數（沒寫極致＝照中→高的比例再推一段，見 beyond）
  *   shadow     主光投影貼圖的邊長（像素）；進場景時決定
+ *   budget     （極致）畫面總共畫幾個像素：小視窗畫得比螢幕細、4K 螢幕不會畫到 4K；太慢時自動往下調
+ *   cube       （極致）每盞燈的方塊投影貼圖邊長
  *   surface    表面起伏（著色器裡用 noise 推歪法線）開或關；低畫質關掉省手機的片段運算
  *
  * 3D 場景模組的 build 會收到第三個參數 Q = forBuild(level)：{ level, detail, pick(lo, med, hi) }。
@@ -6745,13 +7114,14 @@ UW.define('systems/puzzles', [
 UW.define('systems/quality', ['core/state'], function (store) {
   'use strict';
 
-  var LEVELS = ['low', 'medium', 'high'];
+  var LEVELS = ['low', 'medium', 'high', 'ultra'];
   var PRESET = {
     low:    { res: 0.85, particles: 0.5, detail: 0, shadow: 1024, surface: 0 },
     medium: { res: 1.4,  particles: 0.8, detail: 1, shadow: 2048, surface: 1 },
-    high:   { res: 1.5,  particles: 1,   detail: 2, shadow: 2048, surface: 1 }
+    high:   { res: 1.5,  particles: 1,   detail: 2, shadow: 2048, surface: 1 },
+    ultra:  { res: 2,    particles: 1.7, detail: 3, shadow: 4096, surface: 1, budget: 5e6, cube: 1024 }
   };
-  var LOW_BUDGET = 100000;
+  var LOW_BUDGET = 100000, ULTRA_BUDGET = 1600000;                        // 頂點數：低畫質的建議、極致的上限
 
   function guess() {
     try {
@@ -6767,21 +7137,38 @@ UW.define('systems/quality', ['core/state'], function (store) {
   var STEPS = [1, 1, 0.8, 0.65, 0.8], step = 0;
   /** 濕地面要不要畫真的倒影（light.mirror）。 */
   function mirror() { return setting() !== 'auto' || step < 1; }
-  function canStep() { return setting() === 'auto' && step < STEPS.length - 1; }
+  // 極致只降像素數，不降光影與模型：×0.75、×0.55、×0.4（面積）
+  var AREA = [1, 0.75, 0.55, 0.4], ustep = 0;
+  function canStep() { return setting() === 'ultra' ? ustep < AREA.length - 1 : setting() === 'auto' && step < STEPS.length - 1; }
+  /** 平均一格超過幾毫秒就降：極致以 60 格為目標（低於約 45 格就降），其他約 27 格。 */
+  function slow() { return setting() === 'ultra' ? 22 : 37; }
   /** 降一階；回傳有沒有降。 */
-  function stepDown() { if (!canStep()) return false; step++; return true; }
+  function stepDown() { if (!canStep()) return false; if (setting() === 'ultra') ustep++; else step++; return true; }
   /** 目前的解析度倍率上限。 */
-  function res(lv) { return PRESET[lv].res * (setting() === 'auto' ? STEPS[step] : 1); }
+  function res(lv, area) {
+    if (PRESET[lv].budget) return Math.min(PRESET[lv].res, Math.sqrt(PRESET[lv].budget * AREA[ustep] / Math.max(1, area || 1)));
+    return PRESET[lv].res * (setting() === 'auto' ? STEPS[step] : 1);
+  }
 
   function setting() { var q = store.get().meta.settings.quality; return q && (q === 'auto' || PRESET[q]) ? q : 'auto'; }
   function level() { var q = setting(); return q === 'auto' ? (step >= 4 ? 'low' : guess()) : q; }
   function preset(lv) { return PRESET[lv || level()]; }
-  function forBuild(lv) {
-    var d = PRESET[lv].detail;
-    return { level: lv, detail: d, pick: function (lo, med, hi) { return [lo, med, hi][d]; } };
+  /**
+   * 場景沒寫「極致」要用多少時，照「中 → 高」的比例再往上推一段（最多 1.5 倍）：片數變多、格子變細。
+   * 5 以下的整數不推（那是細分層級、方塊格數，多一級就是四倍頂點）。
+   */
+  function beyond(med, hi) {
+    if (typeof hi !== 'number' || typeof med !== 'number' || med <= 0 || hi <= 0 || (hi <= 5 && hi % 1 === 0)) return hi;
+    var v = hi * Math.min(1.5, Math.max(0.72, Math.pow(hi / med, 0.8)));
+    return hi % 1 === 0 && med % 1 === 0 ? Math.round(v) : v;
   }
 
-  return { LEVELS: LEVELS, PRESET: PRESET, LOW_BUDGET: LOW_BUDGET, setting: setting, level: level, guess: guess, preset: preset, res: res, mirror: mirror, stepDown: stepDown, forBuild: forBuild };
+  function forBuild(lv) {
+    var d = PRESET[lv].detail;
+    return { level: lv, detail: d, pick: function (lo, med, hi, ultra) { return d === 3 ? (ultra === undefined ? beyond(med, hi) : ultra) : [lo, med, hi][d]; } };
+  }
+
+  return { LEVELS: LEVELS, PRESET: PRESET, LOW_BUDGET: LOW_BUDGET, ULTRA_BUDGET: ULTRA_BUDGET, setting: setting, level: level, guess: guess, preset: preset, res: res, mirror: mirror, stepDown: stepDown, slow: slow, forBuild: forBuild };
 });
 
 ;
@@ -8085,7 +8472,7 @@ UW.define('ui/screens/settings', [
   'use strict';
   var h = dom.h;
   var MOTION = ['auto', 'full', 'reduced', 'off'];
-  var QUALITY = ['auto', 'low', 'medium', 'high'];
+  var QUALITY = ['auto', 'low', 'medium', 'high', 'ultra'];
   var SENS = { min: 0.25, max: 5, step: 0.05 };
   function fmtSens(v) { return String(Math.round(v * 100) / 100); }
 
@@ -8170,7 +8557,8 @@ UW.define('ui/screens/settings', [
                   onclick: function () { set('quality', q); }
                 }, S.t('settings.quality.' + q));
               })),
-              quality.setting() === 'auto' ? h('p.setting-hint', S.t('settings.quality.autoIs', { level: S.t('settings.quality.' + quality.level()) })) : null),
+              quality.setting() === 'auto' ? h('p.setting-hint', S.t('settings.quality.autoIs', { level: S.t('settings.quality.' + quality.level()) })) : null,
+              quality.setting() === 'ultra' ? h('p.setting-hint', S.t('settings.quality.ultra.hint')) : null),
             sensField(st.lookSens > 0 ? st.lookSens : 1),
             store.get().run && !preview.on()                                  // 預覽時沒有「重新開始」
               ? h('fieldset.setting',
@@ -9506,6 +9894,302 @@ UW.define('worlds/underworld/art/gloom', ['worlds/underworld/art/props', 'worlds
   }
 
   return { gateFar: gateFar, shrine: shrine, bark: bark, wildTree: wildTree, coin: coin, coins: coins, stoneLamps: stoneLamps, oldStones: oldStones, deadTree: deadTree, banner: banner, chain: chain, spanChain: spanChain, talismans: talismans, lampString: lampString, willow: willow, face: face, crowd: crowd };
+});
+
+;
+/* src/worlds/underworld/art/lavish.js */
+/*
+ * art/lavish.js — 「極致」畫質專用的細節建材（2026-12-25）
+ *
+ * 只在 Q.detail > 2（systems/quality 的 'ultra'）時由各場景的 lavish() 使用；手機與「高」不會建到這些。
+ * 每個函式回傳一個零件（同類的東西合成一個），座標都是場景座標：
+ *   meadow 叢草（每叢 5～8 片、會擺、帶草穗）  pebbles 小石子       ferns 蕨與寬葉      shrooms 微微發光的小菇
+ *   climber 攀在牆與柱上的藤葉                 roots 爬過地面的樹根  butterflies 魂蝶    ingots 紙元寶（一堆一堆）
+ *   books 書冊與卷軸                           bells 簷角風鈴        beasts 脊獸          pines 山稜上的松
+ *   perch 在山石上找落腳點（給松、蕨用）
+ *   pagoda 遠方的寶塔（窗裡有燈）              cards 吊著的木牌      drips 融在地上的蠟
+ * place(r) → [x, y, z] 或 null（跟 sculpt.grass 同一種寫法；r＝亂數函式）。
+ * 氛圍禁區同全專案：不做骷髏、人臉。模組定義當下不碰 DOM。
+ */
+UW.define('worlds/underworld/art/lavish', ['worlds/underworld/art/sculpt'], function (S) {
+  'use strict';
+
+  var Math = globalThis.Math, PI = Math.PI, TAU = PI * 2;
+  var clamp = S.clamp, mix = S.mix;
+
+  function V(q, p, n, c, g, mat) { var i = q.vert(p, n), k = i * 4; q.c[k] = c[0] * g; q.c[k + 1] = c[1] * g; q.c[k + 2] = c[2] * g; q.c[k + 3] = mat || 0; return i; }
+  function rgb(M, c) { return Array.isArray(c) ? c : M.hex(c); }
+  /** 把一個小零件蓋很多份進 q：at＝[x,y,z]，s 縮放、ry 轉向、g 明暗。 */
+  function stamp(q, src, at, s, ry, g, sy, rx) {
+    var c = Math.cos(ry), n = Math.sin(ry), cx = Math.cos(rx || 0), sx = Math.sin(rx || 0), b = q.p.length / 3, k, x, y, z, t;
+    sy = sy || s;
+    for (k = 0; k < src.p.length; k += 3) {
+      x = src.p[k] * s; y = src.p[k + 1] * sy; z = src.p[k + 2] * s; t = y * cx - z * sx; z = y * sx + z * cx; y = t;
+      q.p.push(at[0] + x * c + z * n, at[1] + y, at[2] - x * n + z * c);
+      x = src.n[k]; y = src.n[k + 1]; z = src.n[k + 2]; t = y * cx - z * sx; z = y * sx + z * cx; y = t;
+      q.n.push(x * c + z * n, y, -x * n + z * c); q.uv.push(-1, -1);
+    }
+    for (k = 0; k < src.c.length; k += 4) q.c.push(src.c[k] * g, src.c[k + 1] * g, src.c[k + 2] * g, src.c[k + 3]);
+    for (k = 0; k < src.i.length; k++) q.i.push(src.i[k] + b);
+  }
+
+  /**
+   * 在已經建好的零件上找站得住的地方（山稜、岩頂）：把 box＝[x0,x1,y0,y1,z0,z1] 切成 cell 見方的格子，每格取最高的那個朝上的頂點。
+   * 回傳 [x, y, z] 清單，照 seed 打散後取前 n 個；給 pines、ferns、pagoda 這些要長在山石上的東西用。
+   */
+  function perch(parts, box, cell, n, seed) {
+    var best = {}, out = [];
+    parts.forEach(function (q) {
+      for (var k = 0; k < q.p.length; k += 3) {
+        var x = q.p[k], y = q.p[k + 1], z = q.p[k + 2]; if (x < box[0] || x > box[1] || y < box[2] || y > box[3] || z < box[4] || z > box[5]) continue;
+        var key = Math.floor(x / cell) + ',' + Math.floor(z / cell); if (!best[key] || y > best[key][1]) best[key] = [x, y, z];
+      }
+    });
+    for (var i in best) out.push(best[i]);
+    out.sort(function (a, b) { return a[0] - b[0] || a[2] - b[2]; });
+    var h = function (v) { var t = Math.sin(v[0] * 12.9 + v[2] * 78.2 + (seed || 0)) * 43758.5; return t - Math.floor(t); };
+    return out.map(function (v) { return [h(v), v]; }).sort(function (a, b) { return a[0] - b[0]; }).slice(0, n).map(function (e) { return e[1]; });
+  }
+
+  // ───────── 植物 ─────────
+  /** o = { h, w?, color, tip?（葉尖色）, seeds?（0..1 有草穗的比例） } */
+  function meadow(M, n, place, seed, o) {
+    var r = M.rng(seed), q = new M.Part(), c = rgb(M, o.color || '#2f3a28'), tip = rgb(M, o.tip || '#5a6040'), hh = o.h || 0.4, w0 = o.w || 0.011, SEG = 4;
+    for (var k = 0; k < n; k++) {
+      var p = place(r); if (!p) continue;
+      var blades = 5 + Math.floor(r() * 4), a0 = r() * TAU, big = 0.65 + r() * 0.7, tone = 0.6 + r() * 0.6;
+      for (var b = 0; b < blades; b++) {
+        var a = a0 + b * 2.4 + r() * 0.5, h = hh * big * (0.55 + r() * 0.7), out = h * (0.25 + 0.55 * r()), ca = Math.cos(a), sa = Math.sin(a), bx = p[0] + ca * 0.02, bz = p[2] + sa * 0.02, id = [];
+        for (var j = 0; j <= SEG; j++) {
+          var v = j / SEG, wd = w0 * (1 - v * v * 0.95) * (0.7 + 0.3 * big), ox = out * v * v, y = h * (v - 0.22 * v * v), sw = Math.min(0.4, h * v * v * 0.14), col = [mix(c[0], tip[0], v), mix(c[1], tip[1], v), mix(c[2], tip[2], v)], g = tone * (0.35 + 0.8 * v);
+          id.push(V(q, [bx + ca * ox - sa * wd, p[1] + y, bz + sa * ox + ca * wd], [ca * 0.35 - sa * 0.4, 0.75, sa * 0.35 + ca * 0.4], col, g, sw), V(q, [bx + ca * ox + sa * wd, p[1] + y, bz + sa * ox - ca * wd], [ca * 0.35 + sa * 0.4, 0.75, sa * 0.35 - ca * 0.4], col, g * 0.85, sw));
+        }
+        for (j = 0; j < SEG; j++) q.quad(id[j * 2], id[j * 2 + 1], id[j * 2 + 3], id[j * 2 + 2]);
+        if (b === 0 && r() < (o.seeds || 0)) for (j = 0; j < 7; j++) {                       // 草穗：一顆顆小籽
+          var e = j / 6, sx = bx + ca * out * (1 + 0.2 * e), sy = p[1] + h * (0.78 + 0.34 * e), sz = bz + sa * out * (1 + 0.2 * e), z0 = 0.014 * (1.2 - e), d = j % 2 ? 1 : -1, s1 = Math.min(0.4, h * 0.15);
+          q.tri(V(q, [sx, sy, sz], [0, 0.6, 0.7], tip, 1.1, s1), V(q, [sx - sa * z0 * d * 2, sy + z0 * 2, sz + ca * z0 * d * 2], [0, 0.6, 0.7], tip, 1.3, s1), V(q, [sx, sy + z0 * 2.6, sz], [0, 0.6, 0.7], tip, 0.9, s1));
+        }
+      }
+    }
+    return q;
+  }
+
+  /** 小石子：o = { size, color } */
+  function pebbles(M, n, place, seed, o) {
+    var r = M.rng(seed), q = new M.Part(), c = o.color || '#4a5456', s0 = o.size || 0.05, kinds = [0, 1, 2, 3].map(function (k) {
+      return M.icosphere(1, 1).deform(function (x, y, z) { var g = 1 + 0.28 * M.noise(x * 1.4 + k * 7, y * 1.4, z * 1.4); return [x * g * 1.2, y * g * 0.6, z * g * 0.9]; }).smooth().paint(c, M.MAT.MATTE).surface('stone');
+    });
+    for (var k = 0; k < n; k++) { var p = place(r); if (!p) continue; var s = s0 * (0.35 + 1.5 * Math.pow(r(), 3)); stamp(q, kinds[k % 4], [p[0], p[1] + s * 0.2, p[2]], s, r() * TAU, 0.6 + r() * 0.8); }
+    return q;
+  }
+
+  /** 蕨：list＝[[x, y, z, 大小]…]；每株 7～10 片羽葉，往外垂。 */
+  function ferns(M, list, seed, col) {
+    var r = M.rng(seed), q = new M.Part(), c = rgb(M, col || '#2c4632');
+    list.forEach(function (f) {
+      var n = 7 + Math.floor(r() * 4), s = f[3], a0 = r() * TAU;
+      for (var k = 0; k < n; k++) {
+        var a = a0 + k * TAU / n + r() * 0.3, ca = Math.cos(a), sa = Math.sin(a), L = s * (0.75 + 0.45 * r()), up = 0.55 + 0.35 * r(), tone = 0.55 + 0.6 * r(), N = 11;
+        for (var j = 1; j <= N; j++) {
+          var t = j / N, d = L * t, y = f[1] + L * (up * t * 1.3 - 0.95 * t * t * up), x = f[0] + ca * d, z = f[2] + sa * d, w = 0.24 * L * Math.sin(PI * Math.min(1, 0.16 + t * 0.86)), wd = L / N * 0.55, sw = Math.min(0.3, d * t * 0.05);
+          for (var e = -1; e <= 1; e += 2) {                                                  // 一對小葉
+            var px = -sa * w * e + ca * w * 0.35, pz = ca * w * e + sa * w * 0.35, nn = [-sa * e * -0.2, 0.92, ca * e * -0.2];
+            q.tri(V(q, [x - ca * wd, y, z - sa * wd], nn, c, tone * 0.6, sw), V(q, [x + ca * wd, y + 0.004, z + sa * wd], nn, c, tone * 0.75, sw), V(q, [x + px, y - w * 0.28, z + pz], nn, c, tone * (1 + 0.5 * t), sw));
+          }
+        }
+      }
+    });
+    return q;
+  }
+
+  /** 發光小菇：list＝[[x, y, z, 大小]…]，一處長三到六朵；col＝菌傘的光。 */
+  function shrooms(M, list, seed, col) {
+    var r = M.rng(seed), q = new M.Part(), c = rgb(M, col || '#2f8f80');
+    var cap = M.lathe([[0, 0.02], [0.3, 0], [0.5, -0.06], [0.52, -0.02], [0.4, 0.2], [0.2, 0.34], [0, 0.38]], 14).paint('#fff', M.MAT.STEADY).tint(function (x, y, z) {
+      var d = Math.hypot(x, z), e = y < 0.02 ? 1.5 : 0.22 + 0.75 * Math.pow(d / 0.52, 3); return [c[0] * e, c[1] * e, c[2] * e];     // 傘褶最亮、傘緣微亮
+    }), stem = M.lathe([[0.11, 0], [0.07, 0.4], [0.06, 1]], 7).paint('#6c7a6c', M.MAT.MATTE);
+    list.forEach(function (f) {
+      for (var k = 0, n = 3 + Math.floor(r() * 4); k < n; k++) {
+        var a = r() * TAU, d = f[3] * (0.2 + 1.3 * r()) * (k ? 1 : 0), s = f[3] * (k ? 0.35 + 0.5 * r() : 1), h = s * (1.1 + 0.9 * r()), x = f[0] + Math.cos(a) * d, z = f[2] + Math.sin(a) * d;
+        stamp(q, stem, [x, f[1], z], s, 0, 0.8, h); stamp(q, cap, [x, f[1] + h, z], s, r() * TAU, 0.75 + 0.4 * r(), null, (r() - 0.5) * 0.4);
+      }
+    });
+    return q;
+  }
+
+  /**
+   * 攀藤：list＝[{ at:[x,y,z]（根部）, h（爬多高）, w（往兩旁散多寬）, face（牆面朝向的角度，0＝+Z）, r?（柱子半徑：葉子包著柱面）, n?（幾條莖） }]
+   */
+  function climber(M, list, seed, col) {
+    var r = M.rng(seed), q = new M.Part(), c = rgb(M, col || '#26382a'), stem = [0.075, 0.06, 0.045];
+    list.forEach(function (v) {
+      var cf = Math.cos(v.face || 0), sf = Math.sin(v.face || 0);
+      function on(u, y, lift) {                                                               // 牆面（或柱面）上的點與法線
+        var x = u, z = lift, nx = 0, nz = 1;
+        if (v.r) { var a = u / v.r; x = Math.sin(a) * (v.r + lift); z = Math.cos(a) * (v.r + lift); nx = Math.sin(a); nz = Math.cos(a); }
+        return { p: [v.at[0] + x * cf + z * sf, v.at[1] + y, v.at[2] - x * sf + z * cf], n: [nx * cf + nz * sf, 0.15, -nx * sf + nz * cf], t: [nz * cf - nx * sf, 0, -nz * sf - nx * cf] };
+      }
+      for (var k = 0, n = v.n || 5; k < n; k++) {
+        var u = (r() - 0.5) * v.w * 0.5, dir = (r() - 0.5) * 0.9, H = v.h * (0.45 + 0.6 * r()), step = 0.07, prev = null, ph = r() * 9;
+        for (var y = 0; y < H; y += step) {
+          u += (dir * 0.5 + 0.8 * Math.sin(y * 2.6 + ph)) * step * 0.6; if (Math.abs(u) > v.w / 2) { u = clamp(u, -v.w / 2, v.w / 2); dir = -dir; }
+          var o = on(u, y, 0.012), th = 0.012 * (1 - 0.7 * y / H), A = V(q, [o.p[0] - o.t[0] * th, o.p[1], o.p[2] - o.t[2] * th], o.n, stem, 1), B = V(q, [o.p[0] + o.t[0] * th, o.p[1], o.p[2] + o.t[2] * th], o.n, stem, 0.7);
+          if (prev) q.quad(prev[0], prev[1], B, A); prev = [A, B];
+          for (var j = 0; j < 3; j++) {                                                        // 心形葉：四個三角形
+            if (r() < 0.25 + 0.4 * y / v.h * 0.6) continue;
+            var e = on(u + (r() - 0.5) * 0.2, y + (r() - 0.5) * 0.09, 0.02 + r() * 0.05), s = 0.032 + 0.034 * r(), g = 0.45 + 0.85 * r(), tl = (r() - 0.5) * 1.2, tx = e.t, nn = [e.n[0] + tx[0] * (r() - 0.5) * 0.9, 0.35 + 0.3 * r(), e.n[2] + tx[2] * (r() - 0.5) * 0.9];
+            var P = function (a1, b1, l) { var aa = a1 * Math.cos(tl) - b1 * Math.sin(tl), bb = a1 * Math.sin(tl) + b1 * Math.cos(tl); return [e.p[0] + tx[0] * aa * s + e.n[0] * l * s, e.p[1] + bb * s, e.p[2] + tx[2] * aa * s + e.n[2] * l * s]; };
+            var m = V(q, P(0, 0.25, 0.25), nn, c, g * 0.7), l0 = V(q, P(-0.55, 0.85, 0), nn, c, g), l1 = V(q, P(-0.95, 0.1, 0), nn, c, g * 1.1), bt = V(q, P(0, -1.15, 0.5), nn, c, g * 1.3), r1 = V(q, P(0.95, 0.1, 0), nn, c, g), r0 = V(q, P(0.55, 0.85, 0), nn, c, g * 0.9);
+            q.tri(m, l0, l1); q.tri(m, l1, bt); q.tri(m, bt, r1); q.tri(m, r1, r0);
+          }
+        }
+      }
+    });
+    return q;
+  }
+
+  /** 樹根：從 list 的 [x, z] 往外爬，貼著 gy(x,z)。o = { gy, len, r, n, color, from?, to?（角度範圍） } */
+  function roots(M, x, z, seed, o) {
+    var r = M.rng(seed), out = [];
+    for (var k = 0; k < o.n; k++) {
+      var a = mix(o.from || 0, o.to == null ? TAU : o.to, (k + r() * 0.7) / o.n), L = o.len * (0.6 + 0.6 * r()), pts = [], px = x, pz = z, R = o.r * (0.6 + 0.6 * r());
+      for (var j = 0; j <= 16; j++) { var t = j / 16; pts.push([px, o.gy(px, pz) + R * 0.35 * (1 - t) + 0.05 * Math.sin(j * 1.3 + k) * (1 - t) - 0.02 * t, pz]); a += (r() - 0.5) * 0.7; px += Math.cos(a) * L / 16; pz += Math.sin(a) * L / 16; }
+      out.push(M.tube(pts, function (t) { return R * (1 - 0.88 * t); }, 9).deform(function (x1, y1, z1) { var g = 0.012 * M.noise(x1 * 14, y1 * 14, z1 * 14); return [x1 + g, y1 + g, z1 - g]; }).smooth().paint(o.color || '#3a2f27', M.MAT.MATTE).noUV().surface('bark'));
+    }
+    return out;
+  }
+
+  // ───────── 靈異與祭祀 ─────────
+  /** 魂蝶：list＝[[x, y, z, 大小, 朝向, 開合 0..1]…]；兩對薄翅，翅脈暗、翅緣亮，會隨風飄。 */
+  function butterflies(M, list, col) {
+    var q = new M.Part(), c = rgb(M, col || '#58c8b4'), wing = [[0, 0], [0.18, 0.5], [0.62, 0.86], [1, 0.8], [1.02, 0.42], [0.7, 0.08], [0.86, -0.28], [0.7, -0.66], [0.4, -0.72], [0.12, -0.36]];
+    list.forEach(function (b) {
+      var ca = Math.cos(b[4]), sa = Math.sin(b[4]), s = b[3], up = 0.25 + 1.15 * b[5];
+      [-1, 1].forEach(function (e) {
+        var P = function (w) { var x = Math.cos(up) * w[0] * e, y = Math.sin(up) * w[0], z = w[1]; return [b[0] + (x * ca + z * sa) * s, b[1] + (y + 0.15 * z) * s, b[2] + (-x * sa + z * ca) * s]; };
+        var m = V(q, P([0.42, 0.12]), [0, 1, 0], c, 0.32, M.MAT.STEADY + 0.2), ids = wing.map(function (w, i) { return V(q, P(w), [0, 1, 0], c, i === 0 ? 0.25 : i === 5 ? 0.35 : 0.95, M.MAT.STEADY + 0.2); });
+        ids.forEach(function (id, i) { q.tri(m, id, ids[(i + 1) % ids.length]); });
+      });
+      var bd = [[0, 0.62], [0.045, 0], [0, -0.42], [-0.045, 0]].map(function (w) { return V(q, [b[0] + (w[0] * ca + w[1] * sa) * s, b[1] + 0.15 * w[1] * s, b[2] + (-w[0] * sa + w[1] * ca) * s], [0, 1, 0], [0.02, 0.03, 0.03], 1, M.MAT.STEADY + 0.2); });
+      q.quad(bd[0], bd[1], bd[2], bd[3]);
+    });
+    return q;
+  }
+
+  /** 紙元寶：list＝[[x, y, z, 堆多寬, 幾個]…]，往中間疊高。gold＝金紙色。 */
+  function ingots(M, list, seed) {
+    var r = M.rng(seed), q = new M.Part(), kinds = ['#b8862e', '#a8a294'].map(function (c) {
+      var body = M.sheet(1, 1, 12, 6, function (u, v) { var a = u * TAU, e = Math.pow(Math.abs(Math.cos(a)), 3), R = 0.45 + 0.55 * v; return [Math.cos(a) * R * 1.05, v * (0.34 + 0.42 * e), Math.sin(a) * R * 0.5]; }).paint(c, M.MAT.PAPER);
+      var top = M.sphere(0.36, 10, 6).scale(1.25, 0.8, 0.95).move(0, 0.3, 0).paint(c, M.MAT.PAPER); stamp(body, top, [0, 0, 0], 1, 0, 1.15); return body.noUV();
+    });
+    list.forEach(function (h) {
+      for (var k = 0; k < h[4]; k++) { var a = r() * TAU, d = Math.sqrt(r()), lift = Math.floor((1 - d) * h[4] / 14) * r(); stamp(q, kinds[r() < 0.78 ? 0 : 1], [h[0] + Math.cos(a) * d * h[3], h[1] + lift * 0.055, h[2] + Math.sin(a) * d * h[3]], 0.062 + 0.02 * r(), r() * TAU, 0.6 + 0.6 * r(), null, (r() - 0.5) * 0.7); }
+    });
+    return q;
+  }
+
+  /** 書冊與卷軸：list＝[[x, y, z, 朝向, 幾冊]…]；每疊頂上有時壓一支卷軸。 */
+  function books(M, list, seed) {
+    var r = M.rng(seed), p = [], cov = ['#3a2a4a', '#4a2620', '#24403c', '#4a3c22', '#2a3444'];
+    list.forEach(function (b, i) {
+      var y = b[1], n = b[4];
+      for (var k = 0; k < n; k++) {
+        var w = 0.2 + 0.05 * r(), d = 0.28 + 0.06 * r(), h = 0.03 + 0.035 * r(), a = b[3] + (r() - 0.5) * 0.35, x = b[0] + (r() - 0.5) * 0.03, z = b[2] + (r() - 0.5) * 0.03, c = cov[Math.floor(r() * 5)];
+        p.push(M.box(w * 0.97, h * 0.82, d * 0.97, 3).tint(function (px, py) { var g = 0.75 + 0.25 * Math.sin(py * 900); return [0.36 * g, 0.31 * g, 0.21 * g]; }).noUV().rotate(0, a, 0).move(x, y + h / 2, z));
+        [0.08, 0.92].forEach(function (e) { p.push(M.box(w, h * 0.13, d, 1).paint(c, M.MAT.MATTE).noUV().surface('cloth').rotate(0, a, 0).move(x, y + h * e, z)); });
+        p.push(M.box(0.008, h, d, 1).move(-w / 2, 0, 0).paint(c, M.MAT.MATTE).noUV().rotate(0, a, 0).move(x, y + h / 2, z)); y += h * 1.02;
+      }
+      if (i % 2 === 0) scroll(M, p, b[0], y + 0.035, b[2], b[3] + 0.6 + r(), 0.32, i % 4 ? '#5a1c1a' : '#2c4038');
+    });
+    return p;
+  }
+  function scroll(M, p, x, y, z, a, L, col) {
+    p.push(M.lathe([[0, 0], [0.012, 0], [0.018, 0.02], [0.012, 0.035], [0.034, 0.036], [0.034, L - 0.036], [0.012, L - 0.035], [0.018, L - 0.02], [0.012, L], [0, L]], 12).move(0, -L / 2, 0).rotate(PI / 2, 0, 0).rotate(0, a, 0).move(x, y, z).paint('#7d7254', M.MAT.MATTE).noUV(),
+      M.torus(0.0355, 0.004, 14, 5).rotate(PI / 2, 0, 0).rotate(0, a, 0).move(x, y, z).paint(col, M.MAT.MATTE).noUV());
+  }
+  /** 散在地上的卷軸：list＝[[x, y, z, 朝向]…] */
+  function scrolls(M, list) { var p = []; list.forEach(function (s, i) { scroll(M, p, s[0], s[1] + 0.036, s[2], s[3], 0.34 + 0.08 * (i % 3), ['#5a1c1a', '#2c4038', '#4a3c22'][i % 3]); }); return p; }
+
+  /** 融在地上的蠟：蠟燭腳邊一灘灘白蠟。list＝[[x, y, z, 半徑, 色]…] */
+  function drips(M, list, seed) {
+    return list.map(function (d, i) {
+      return M.sheet(1, 1, 26, 4, function (u, v) { var a = u * TAU, R = d[3] * v * (1 + 0.35 * M.noise(Math.cos(a) * 2 + i * 3 + seed, Math.sin(a) * 2, 1)); return [d[0] + Math.cos(a) * R, d[1] + 0.02 * Math.pow(1 - v * v, 0.6), d[2] + Math.sin(a) * R]; }).smooth().paint(d[4] || '#8c8472', M.MAT.GLAZE).noUV();
+    });
+  }
+
+  // ───────── 屋頂 ─────────
+  /** 風鈴：掛在簷角的小銅鈴＋一片鈴舌。list＝[[x, y, z, 大小]…]，y＝吊點。 */
+  function bells(M, list) {
+    var q = new M.Part(), bell = M.lathe([[0.02, 0.2], [0.05, 0.2], [0.075, 0.16], [0.085, 0.06], [0.115, 0], [0.105, 0], [0.075, 0.06], [0.06, 0.15], [0, 0.17]], 14).paint('#7d6a3c', M.MAT.METAL).surface('metal').sway(0.03);
+    var tag = M.sheet(0.1, 0.16, 1, 2).move(0, -0.2, 0).paint('#8a3228', M.MAT.PAPER).noUV().sway(0.09), rope = M.tube([[0, 0.42, 0], [0, 0.2, 0]], 0.008, 4).paint('#2a2620', M.MAT.MATTE).noUV(), tongue = M.tube([[0, 0.12, 0], [0, -0.13, 0]], 0.005, 4).paint('#2a2620', M.MAT.MATTE).noUV().sway(0.05);
+    list.forEach(function (b, i) { [rope, bell, tongue, tag].forEach(function (s) { stamp(q, s, [b[0], b[1] - 0.42 * b[3], b[2]], b[3], i * 1.1, 0.85 + 0.3 * ((i * 0.37) % 1)); }); });
+    return q;
+  }
+
+  /** 脊獸：蹲坐的小獸一排（只看得到輪廓）。list＝[[x, y, z, 朝向, 高]…] */
+  var beastMesh = null;
+  function beasts(M, list, col) {
+    if (!beastMesh) beastMesh = S.sdfMesh(M, function (p) {
+      var q = [Math.abs(p[0]), p[1], p[2]], d = S.ell(q, [0, 0.3, -0.08], [0.17, 0.26, 0.2]);
+      d = S.smin(d, S.cap(q, [0, 0.4, 0.02], [0, 0.72, 0.1], 0.13, 0.11), 0.09); d = S.smin(d, S.ell(q, [0, 0.8, 0.16], [0.13, 0.12, 0.17]), 0.05);
+      d = S.smin(d, S.cap(q, [0.08, 0.4, 0.12], [0.09, 0.04, 0.2], 0.055, 0.05), 0.04); d = S.smin(d, S.cap(q, [0.12, 0.12, -0.02], [0.13, 0.05, 0.12], 0.09, 0.05), 0.05);
+      d = S.smin(d, S.cap(q, [0.06, 0.88, 0.08], [0.12, 1.04, 0.0], 0.035, 0.012), 0.02); return S.smin(d, S.cap(q, [0, 0.2, -0.24], [0, 0.62, -0.34], 0.05, 0.03), 0.05);
+    }, [-0.32, -0.04, -0.46], [0.32, 1.1, 0.42], 0.05, M.MAT.MATTE, function (p, ao) { var g = 0.45 + 0.75 * ao; return [0.8 * g, 0.8 * g, 0.8 * g]; });
+    var q = new M.Part(), c = rgb(M, col || '#3a4442');
+    list.forEach(function (b) { stamp(q, beastMesh, [b[0], b[1], b[2]], b[4], b[3], 1); });
+    for (var k = 0; k < q.c.length; k += 4) { q.c[k] *= c[0]; q.c[k + 1] *= c[1]; q.c[k + 2] *= c[2]; }
+    return q.noUV().surface('stone');
+  }
+
+  // ───────── 遠景 ─────────
+  /** 山稜上的松：list＝[[x, y, z, 高]…]；歪斜的幹＋一層層平展的葉雲（剪影用）。 */
+  function pines(M, list, seed, col) {
+    var r = M.rng(seed), q = new M.Part(), c = rgb(M, col || '#141c1c');
+    list.forEach(function (t) {
+      var h = t[3], lean = (r() - 0.5) * 0.5 * h, w = 0.042 * h, n = 6 + Math.floor(r() * 3), at = function (v) { return [t[0] + lean * v * v, t[1] + h * v, t[2]]; }, prev = null, j;
+      for (j = 0; j <= 4; j++) { var a = at(j / 4), ww = w * (1 - 0.18 * j), ids = [V(q, [a[0] - ww, a[1], a[2]], [-0.5, 0, 0.8], c, 0.8), V(q, [a[0] + ww, a[1], a[2]], [0.5, 0, 0.8], c, 0.8)]; if (prev) q.quad(prev[0], prev[1], ids[1], ids[0]); prev = ids; }
+      for (j = 0; j < n; j++) {
+        var v = 0.3 + 0.7 * j / (n - 1), b = at(v), R = h * (0.4 - 0.27 * v) * (0.8 + 0.5 * r()), ox = (j % 2 ? 1 : -1) * R * 0.42 * (j < n - 1 ? 1 : 0), top = V(q, [b[0] + ox, b[1] + R * 0.62, b[2]], [0, 1, 0.2], c, 1.5), N = 13, last = null, first = null, bot = V(q, [b[0] + ox, b[1] - R * 0.05, b[2]], [0, -0.5, 0.8], c, 0.5);
+        for (var k = 0; k < N; k++) { var e = k * TAU / N, g = 1 + 0.35 * (r() - 0.5), id = V(q, [b[0] + ox + Math.cos(e) * R * g, b[1] + R * 0.1 * (r() - 0.4), b[2] + Math.sin(e) * R * 0.6 * g], [Math.cos(e) * 0.5, 0.6, Math.sin(e) * 0.5], c, 0.85); if (last != null) { q.tri(top, last, id); q.tri(bot, id, last); } else first = id; last = id; }
+        q.tri(top, last, first); q.tri(bot, first, last);
+      }
+    });
+    return q;
+  }
+
+  /** 遠方的寶塔：o = { x, y, z, s, n（幾層）, body, roof, glow?（窗光色）, lit?（0..1） }；原點＝塔底中心。 */
+  function pagoda(M, o) {
+    var p = [], y = 0, s = o.s, g = rgb(M, o.glow || '#c07a2c'), k, i;
+    p.push(M.lathe([[0, 0], [1.75, 0], [1.75, 0.3], [1.6, 0.34], [1.6, 0.55], [0, 0.55]], 6).flat().paint(o.body, M.MAT.MATTE).noUV().surface('stone')); y = 0.55;
+    for (k = 0; k < o.n; k++) {
+      var R = 1.25 * (1 - 0.085 * k), h = 1.35 * (1 - 0.05 * k);
+      p.push(M.lathe([[R, 0], [R * 0.96, h]], 6).flat().move(0, y, 0).paint(o.body, M.MAT.MATTE).noUV().surface('wood'), M.lathe([[R * 1.12, 0], [R * 1.3, 0.02], [R * 1.3, 0.1], [R * 1.12, 0.1]], 6).flat().move(0, y + 0.02, 0).paint(o.roof, M.MAT.MATTE).noUV());
+      for (i = 0; i < 6; i++) {
+        var a = (i + 0.5) * TAU / 6, ap = R * Math.cos(PI / 6) + 0.015;
+        p.push(M.box(0.09, h, 0.09, 1).move(R + 0.01, h / 2, 0).rotate(0, i * TAU / 6, 0).move(0, y, 0).paint(o.roof, M.MAT.MATTE).noUV());
+        if (((i * 5 + k * 3) % 7) / 7 < (o.lit == null ? 0.8 : o.lit)) p.push(M.sheet(R * 0.56, h * 0.6, 4, 5).paint('#ffffff', M.MAT.STEADY).tint(function (x, yy) { var e = 0.25 + 1.2 * Math.exp(-(x * x * 14 + Math.pow(yy + 0.12, 2) * 7)); return [g[0] * e, g[1] * e, g[2] * e]; }).move(0, 0, ap).rotate(0, a, 0).move(0, y + h * 0.48, 0).noUV());
+      }
+      y += h; p = p.concat(S.put(S.hexRoof(M, 6, R + 0.75, 0.62, { color: o.roof, pitch: 0.22, nv: 5, lift: 0.3, caps: false }).slice(0, -1), 0, y - 0.04, 0)); y += 0.42;
+    }
+    p.push(M.lathe([[0, 0], [0.22, 0], [0.12, 0.2], [0.2, 0.34], [0.09, 0.5], [0.15, 0.62], [0.05, 0.8], [0.03, 1.5], [0, 1.6]], 10).move(0, y + 0.1, 0).paint(o.roof, M.MAT.MATTE).noUV());
+    p.forEach(function (q) { q.scale(s).move(o.x, o.y, o.z); });
+    return p;
+  }
+
+  /** 吊著的祈願木牌：兩點之間一條垂繩，上面一塊塊小木牌與紅繩結。o = { n, sag, seed, s } */
+  function cards(M, a, b, o) {
+    var r = M.rng(o.seed || 1), p = [], n = o.n, q = new M.Part(), s = o.s || 1, at = function (t) { return [mix(a[0], b[0], t), mix(a[1], b[1], t) - (o.sag || 0.3) * 4 * t * (1 - t), mix(a[2], b[2], t)]; };
+    var yaw = Math.atan2(b[0] - a[0], b[2] - a[2]) + PI / 2, plate = M.extrude([[-0.075, -0.11], [0.075, -0.11], [0.075, 0.06], [0.03, 0.1], [-0.03, 0.1], [-0.075, 0.06]], 0.014).noUV().paint('#35271a', M.MAT.MATTE).surface('wood'), knot = M.torus(0.02, 0.007, 10, 5).paint('#8a2420', M.MAT.MATTE).noUV();
+    p.push(M.tube(S.path(24, at), 0.01 * s, 5).paint('#4a3a2a', M.MAT.MATTE).noUV());
+    for (var k = 0; k < n; k++) {
+      var c = at((k + 0.5) / n), L = (0.1 + 0.16 * r()) * s, i;
+      stamp(q, plate, [c[0], c[1] - L - 0.1 * s, c[2]], s, yaw + (r() - 0.5) * 0.7, 0.55 + 0.7 * r()); stamp(q, knot, [c[0], c[1] - L + 0.01, c[2]], s, yaw, 1, null, PI / 2);
+      i = [V(q, [c[0] - 0.004, c[1], c[2]], [0, 0, 1], [0.32, 0.05, 0.05], 1), V(q, [c[0] + 0.004, c[1], c[2]], [0, 0, 1], [0.32, 0.05, 0.05], 1), V(q, [c[0] + 0.004, c[1] - L, c[2]], [0, 0, 1], [0.32, 0.05, 0.05], 1), V(q, [c[0] - 0.004, c[1] - L, c[2]], [0, 0, 1], [0.32, 0.05, 0.05], 1)]; q.quad(i[0], i[1], i[2], i[3]);
+    }
+    p.push(q); return p;
+  }
+
+  return { perch: perch, meadow: meadow, pebbles: pebbles, ferns: ferns, shrooms: shrooms, climber: climber, roots: roots, butterflies: butterflies, ingots: ingots, books: books, scrolls: scrolls, drips: drips, bells: bells, beasts: beasts, pines: pines, pagoda: pagoda, cards: cards, stamp: stamp };
 });
 
 ;
@@ -12478,11 +13162,11 @@ UW.define('worlds/underworld/art/sculpt', ['worlds/underworld/art/props'], funct
     function v(p, n, c, g, mat) { var i = q.vert(p, n); mat += clamp((p[1] - y0) * 0.07, 0, 0.4); q.c[i * 4] = c[0] * g; q.c[i * 4 + 1] = c[1] * g; q.c[i * 4 + 2] = c[2] * g; q.c[i * 4 + 3] = mat; return i; }
     list.forEach(function (f) {
       y0 = f[1];
-      var x = f[0], y = f[1], z = f[2], s = f[3], lod = f[4], h = (0.5 + r() * 0.28) * s, tone = 0.62 + r() * 0.6, lx = (r() - 0.5) * 0.12 * s, lz = (r() - 0.5) * 0.12 * s, st = [0.13, 0.19, 0.1];
+      var x = f[0], y = f[1], z = f[2], s = f[3], lod = Math.min(f[4] + (M.fine ? 1 : 0), 3), h = (0.5 + r() * 0.28) * s, tone = 0.62 + r() * 0.6, lx = (r() - 0.5) * 0.12 * s, lz = (r() - 0.5) * 0.12 * s, st = [0.13, 0.19, 0.1];
       var a0 = v([x - 0.008 * s, y, z], [0, 0.5, 0.8], st, 0.8, 0), a1 = v([x + 0.008 * s, y, z], [0, 0.5, 0.8], st, 0.8, 0), a2 = v([x + lx, y + h, z + lz], [0, 0.5, 0.8], st, 1.2, 0); q.tri(a0, a1, a2);
-      var cx = x + lx, cy = y + h, cz = z + lz, np = [11, 26, 40][lod], seg = [2, 2, 4][lod], sp = r() * TAU;
+      var cx = x + lx, cy = y + h, cz = z + lz, np = [11, 26, 40, 48][lod], seg = [2, 2, 4, 7][lod], sp = r() * TAU;
       for (var k = 0; k < np; k++) {                                            // 花瓣：細長，往外拋出後尖端往下反捲，整朵成一顆球
-        var a = sp + k * 2.39996, el = 0.05 + 1.3 * ((k * 0.618) % 1), L = (0.185 + 0.06 * r()) * s, ca = Math.cos(a), sa = Math.sin(a), w = [0.017, 0.0085, 0.0062][lod] * s, id = [], ds = L / seg, rr = 0.01 * s, up = 0;
+        var a = sp + k * 2.39996, el = 0.05 + 1.3 * ((k * 0.618) % 1), L = (0.185 + 0.06 * r()) * s, ca = Math.cos(a), sa = Math.sin(a), w = [0.017, 0.0085, 0.0062, 0.0056][lod] * s, id = [], ds = L / seg, rr = 0.01 * s, up = 0;
         for (var j = 0; j <= seg; j++) {                                        // 沿著曲線走：先往外上方，再一路往回捲
           var t = j / seg, th = el + 0.7 - 2.5 * t, wd = w * (j === seg ? 0.04 : 0.35 + 0.75 * Math.sin(PI * (0.12 + 0.72 * t)));
           var g = tone * (0.42 + 0.7 * t + 0.4 * el), px = cx + ca * rr, py = cy + up, pz = cz + sa * rr, nn = [ca * 0.5, 0.7, sa * 0.5];
@@ -16758,7 +17442,7 @@ UW.define('worlds/underworld/scenes/08-lunhui', ['art/palette', 'art/draw', 'art
  * 單位約公尺，地面 y = 0，門面 z ≈ 0、面向 +Z。
  * 氛圍禁區：參考圖上的骷髏、人臉不採用，改用傳統獸面；鬼差只用剪影。
  */
-UW.define('worlds/underworld/scenes3d/01-guimen-v2', ['worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove', 'worlds/underworld/art/afar'], function (X, S, G, T, F) {
+UW.define('worlds/underworld/scenes3d/01-guimen-v2', ['worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove', 'worlds/underworld/art/afar', 'worlds/underworld/art/lavish'], function (X, S, G, T, F, E) {
   'use strict';
 
   var Math = globalThis.Math;            // 本地變數：Node 的 vm 裡每次查全域 Math 很慢（建模差好幾倍）
@@ -17318,6 +18002,23 @@ UW.define('worlds/underworld/scenes3d/01-guimen-v2', ['worlds/underworld/art/pro
     return parts;
   }
 
+  /** 極致畫質才有的細節（art/lavish）：路兩側的叢草與蕨、石縫的小菇、盤過地面的樹根、紙元寶、蠟淚、山稜上的松、繞著花飛的魂蝶。 */
+  function lavish(M, base) {
+    var gy = function (x, z) { return groundY(M, x, z); }, at = function (x, z, s) { return [x, gy(x, z) - 0.01, z, s]; }, side = function (r) { return r() < 0.5 ? -1 : 1; };
+    var p = [
+      E.meadow(M, 1500, function (r) { var x = side(r) * (3.25 + Math.pow(r(), 1.3) * 6.6), z = 3.9 + r() * 14.6; if (M.noise(x * 0.55, z * 0.55, 4) < -0.25 || Math.hypot(Math.abs(x) - LION[0], z - LION[1]) < 1.15) return null; return [x, gy(x, z) - 0.02, z]; }, 1101, { h: 0.34, color: '#263126', tip: '#5a6a52', seeds: 0.3 }),
+      E.pebbles(M, 900, function (r) { var x = side(r) * (3.05 + Math.pow(r(), 1.8) * 5), z = 3.9 + r() * 14.6; return [x, gy(x, z), z]; }, 1102, { size: 0.045, color: '#4d585a' }),
+      E.ferns(M, [[-6.1, 4.6, 0.7], [-7.4, 5.4, 0.85], [6.2, 4.4, 0.7], [-3.6, 7.0, 0.5], [3.7, 6.6, 0.52], [-5.0, 8.4, 0.62], [5.6, 9.0, 0.6], [-3.7, 11.2, 0.5], [3.6, 12.2, 0.55], [7.6, 6.2, 0.7], [-8.4, 8.6, 0.8], [8.6, 8.4, 0.75]].map(function (f) { return at(f[0], f[1], f[2]); }), 1103),
+      E.shrooms(M, [[-5.0, 4.3, 0.06], [5.1, 4.2, 0.055], [-3.35, 8.1, 0.05], [3.4, 7.2, 0.05], [-5.9, 9.9, 0.07], [-4.9, 9.8, 0.055], [3.35, 10.9, 0.05], [-3.3, 12.9, 0.045], [6.6, 5.4, 0.07], [-6.9, 4.9, 0.07], [3.5, 14.0, 0.05]].map(function (f) { return at(f[0], f[1], f[2]); }), 1104),
+      E.ingots(M, [[-3.55, gy(-3.55, 6.1) + 0.02, 6.1, 0.3, 60], [3.55, gy(3.55, 8.9) + 0.02, 8.9, 0.26, 46], [-2.2, 0.33, 2.62, 0.2, 26], [2.35, 0.33, 2.62, 0.2, 26]], 1105),
+      E.butterflies(M, [[-2.0, 1.05, 10.6, 0.06, 0.6, 0.6], [-1.55, 1.35, 11.3, 0.05, 2.2, 0.2], [2.1, 1.0, 9.8, 0.06, -0.8, 0.8], [2.6, 1.5, 8.6, 0.05, 1.2, 0.4], [-2.8, 1.7, 7.9, 0.055, 3.0, 0.9], [-4.2, 2.6, 5.7, 0.06, 0.3, 0.5], [1.3, 2.2, 6.4, 0.045, -2.0, 0.3], [4.0, 2.7, 6.1, 0.055, 2.6, 0.7], [-0.9, 2.9, 4.6, 0.045, 0.9, 0.6]]),
+      E.pines(M, E.perch(base, [-60, 60, 14, 70, -64, -24], 2.3, 46, 3).map(function (v, i) { return [v[0], v[1] - 0.3, v[2], 2.0 + 1.6 * ((i * 0.618) % 1)]; }), 1106, '#1b2427')
+    ];
+    p = p.concat(E.roots(M, -5.35, 9.2, 1107, { gy: gy, len: 2.6, r: 0.13, n: 8, color: '#3a2f27' }),
+      E.drips(M, [[-2.5, 0.315, 2.95, 0.34], [2.75, 0.315, 2.9, 0.34], [-2.95, 0.25, 6.6, 0.2], [2.98, 0.25, 8.3, 0.19], [-2.98, 0.25, 9.0, 0.18], [3.0, 0.25, 10.6, 0.17]], 3));
+    return p;
+  }
+
   return {
     /** 給 scripts/cover-scene.js（封面底圖）用的零件：set(q) 先設定畫質。 */
     kit: { set: function (q) { Q = q || Q_HIGH; beastCache = {}; }, gate: gate, rocks: rocks, vines: vines, far: far, stairs: stairs, ground: ground, groundY: groundY, joss: joss, FLOOR: FLOOR, LEAF_H: LEAF_H, LEAF_W: LEAF_W, ATLAS: ATLAS },
@@ -17356,6 +18057,7 @@ UW.define('worlds/underworld/scenes3d/01-guimen-v2', ['worlds/underworld/art/pro
       envoy:  { p: [ENVOY[0], 1.55, ENVOY[1]], r: 0.95 },
       paper:  { p: [-1.45, 0.12, 6.1], r: 0.55 }
     },
+    ultra: { light: { volume: 1 } },      // 極致畫質另外加的光與粒子
     particles: [
       { kind: 'joss', count: 34, min: [-8, 0, 2], max: [8, 9, 14] },
       { kind: 'mist', count: 34, min: [-15, 0.2, -1], max: [15, 1.3, 13] },
@@ -17373,8 +18075,8 @@ UW.define('worlds/underworld/scenes3d/01-guimen-v2', ['worlds/underworld/art/pro
     build: function (M, P, q) {
       Q = q || Q_HIGH; beastCache = {};
       // 由近到遠：擋在前面的先畫，後面被遮住的像素顯示卡就不用算（手機差很多）
-      return [].concat(residents(M), growth(M), canopy(M), envoy(M, ENVOY[0], ENVOY[1]), lanternPost(M, -6.9, 7.0, -1, 3), lanternPost(M, 6.9, 7.4, 1, 8), lions(M), notice(M, 8.2, 3.7),
-        gateLamps(M), gate(M), offerings(M), joss(M), stairs(M), ground(M), chains(M), rocks(M), vines(M), rear(M), waterfall(M), cliffTemple(M), far(M));
+      var all = [].concat(residents(M), growth(M), canopy(M), envoy(M, ENVOY[0], ENVOY[1]), lanternPost(M, -6.9, 7.0, -1, 3), lanternPost(M, 6.9, 7.4, 1, 8), lions(M), notice(M, 8.2, 3.7),
+        gateLamps(M), gate(M), offerings(M), joss(M), stairs(M), ground(M), chains(M), rocks(M), vines(M), rear(M), waterfall(M), cliffTemple(M), far(M)); return Q.detail > 2 ? all.concat(lavish(M, all)) : all;
     },
     texture: function (ctx, s, P, D) {
       ctx.clearRect(0, 0, s, s);
@@ -19025,7 +19727,7 @@ UW.define('worlds/underworld/scenes3d/01-guimen', [], function () {
  * 2026-12-23 重擺直立構圖：牌坊放大拉近（ARCH_K）、天上一輪血月、右前方枯樹垂著紅布條、送行的魂影一路穿過牌坊。
  * 熱點 id 與原版相同：flowers／stele／shoe／rest／lights；老嫗的出現條件也相同。
  */
-UW.define('worlds/underworld/scenes3d/02-huangquan-v2', ['worlds/underworld/art/relic-models', 'worlds/underworld/art/qiu', 'worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove'], function (relicModels, qiu, X, S, G, T) {
+UW.define('worlds/underworld/scenes3d/02-huangquan-v2', ['worlds/underworld/art/relic-models', 'worlds/underworld/art/qiu', 'worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove', 'worlds/underworld/art/lavish'], function (relicModels, qiu, X, S, G, T, E) {
   'use strict';
 
   var Math = globalThis.Math, PI = Math.PI, TAU = PI * 2;
@@ -19288,6 +19990,26 @@ UW.define('worlds/underworld/scenes3d/02-huangquan-v2', ['worlds/underworld/art/
     return p.concat(G.coins(M, Q, spots, M.rng(78), ['#8d7c55', '#6b5c3e']), relicModels.inScene.prop(M, 'relic-05', { k: Q.pick(0.25, 0.45, 0.7), rect: ATLAS.shoe }).map(function (q) { return q.move(0, 0.04, 0).scale(0.15).rotate(0, 0.7, 0).rotate(0, 0, -0.06).move(roadX(6.5) + 0.35, 0.035, 6.5); }));
   }
 
+  /** 極致畫質才有的細節（art/lavish）：花海底下的叢草、路緣的碎石與小菇、花上的魂蝶、牌坊簷角的風鈴與脊獸、樑下的祈願木牌、遠方的塔與山稜的松。 */
+  function lavish(M, base) {
+    var gy = function (x, z) { return groundY(M, x, z); }, at = function (dx, z, s) { var x = roadX(z) + (dx < 0 ? -1 : 1) * (roadHalf(z) + Math.abs(dx)); return [x, gy(x, z) - 0.01, z, s]; }, k, fly = [], r = M.rng(2107);
+    var K = ARCH_K, cx = roadX(ARCH_Z), hw = roadHalf(ARCH_Z) + 0.45, Y = function (q) { return S.put([q], cx, 0, ARCH_Z, 0.04)[0]; };
+    var bells = []; [-1, 1].forEach(function (s) { [-1, 1].forEach(function (f) { bells.push([s * (hw + 0.9) * K, 5.36 * K, f * 0.84 * K, 0.95], [s * (hw + 2.68) * K, 4.1 * K, f * 0.69 * K, 0.85], [s * (hw - 0.08) * K, 3.78 * K, f * 0.69 * K, 0.7]); }); });
+    for (k = 0; k < 26; k++) { var z = 11 - 15 * r(), x = roadX(z) + (r() < 0.5 ? -1 : 1) * (roadHalf(z) + 0.2 + 3.6 * r()); fly.push([x, gy(x, z) + 0.75 + 1.1 * r(), z, 0.045 + 0.025 * r(), r() * TAU, r()]); }
+    var p = [
+      E.meadow(M, 2300, function (r2) { var z2 = 12.6 - Math.pow(r2(), 1.25) * 22, x2 = roadX(z2) + (r2() < 0.5 ? -1 : 1) * (roadHalf(z2) + 0.3 + r2() * 7.5); if (Math.hypot(x2 + 3.1, z2 - 3) < 1.1 || Math.hypot(x2 - 3.6, z2 - 4.4) < 1.3) return null; return [x2, gy(x2, z2) - 0.02, z2]; }, 2101, { h: 0.36, color: '#2a2320', tip: '#7a4038', seeds: 0.35 }),
+      E.pebbles(M, 800, function (r2) { var z2 = 12.6 - r2() * 20, x2 = roadX(z2) + (r2() < 0.5 ? -1 : 1) * (roadHalf(z2) + 0.05 + Math.pow(r2(), 2) * 2.4); return [x2, gy(x2, z2), z2]; }, 2102, { size: 0.045, color: '#5a5052' }),
+      E.shrooms(M, [at(-0.45, 8.6, 0.05), at(0.5, 7.9, 0.05), at(-0.5, 5.3, 0.06), at(0.45, 4.6, 0.05), at(-0.6, 1.9, 0.06), at(0.55, 0.6, 0.06), at(-1.5, 3.6, 0.07), at(1.6, 6.3, 0.06), at(0.5, 10.3, 0.045), at(-0.42, 10.8, 0.045)], 2103, '#b0483c'),
+      E.butterflies(M, fly, '#ff8a5a'),
+      Y(E.bells(M, bells)),
+      Y(E.beasts(M, [1, 1.35, 1.7, 2.05].reduce(function (o, d, i) { return o.concat([[d * K, 5.98 * K, 0, PI / 2, 0.34 - 0.03 * i], [-d * K, 5.98 * K, 0, -PI / 2, 0.34 - 0.03 * i]]); }, []), '#3a4448')),
+      Y(E.climber(M, [{ at: [-hw * K, 1.6, 0.31], h: 2.9, w: 0.56, n: 6 }, { at: [(hw + 2.3) * K, 1.6, 0.31], h: 2.4, w: 0.56, n: 5 }, { at: [-(hw + 2.3) * K, 1.6, 0.31], h: 1.5, w: 0.5, n: 4 }], 2104, '#3a2a24')),
+      E.pines(M, E.perch(base, [-60, 60, 5, 40, -80, -18], 2.6, 60, 5).map(function (v, i) { return [v[0], v[1] - 0.3, v[2], 1.7 + 1.5 * ((i * 0.618) % 1)]; }), 2105, '#1e1012')
+    ];
+    E.cards(M, [-2.25, 4.72, 0.1], [2.25, 4.72, 0.1], { n: 15, sag: 0.3, seed: 2106, s: 1.25 }).forEach(function (q) { p.push(Y(q)); });
+    return p.concat(E.pagoda(M, { x: -17, y: 1.2, z: -47, s: 1.7, n: 6, body: '#2c1a1c', roof: '#1c1113', glow: '#d0702a', lit: 0.75 }), E.pagoda(M, { x: 27, y: 0.5, z: -58, s: 1.7, n: 5, body: '#2c1a1c', roof: '#1c1113', glow: '#c8602a', lit: 0.6 }));
+  }
+
   return {
     id: '02-huangquan', variant: 'v2', vertexBudget: 400000,
     extent: [-8, 9],
@@ -19322,6 +20044,7 @@ UW.define('worlds/underworld/scenes3d/02-huangquan-v2', ['worlds/underworld/art/
       rest:    { p: [3.5, 0.9, 4.45], r: 1.0 },
       lights:  { p: [7, 4.1, -14], r: 1.15 }
     },
+    ultra: { light: { volume: 0.9 } },      // 極致畫質另外加的光與粒子
     particles: [
       { kind: 'petal', count: 70, min: [-9, 0, -6], max: [10, 6, 12] },
       { kind: 'mist', count: 34, min: [-16, 0.3, -26], max: [16, 1.5, 7] },
@@ -19337,7 +20060,7 @@ UW.define('worlds/underworld/scenes3d/02-huangquan-v2', ['worlds/underworld/art/
     build: function (M, P, q) {
       Q = q || Q;
       var lamps = []; posts.forEach(function (p, i) { lamps = lamps.concat(lampPost(M, p, i)); });
-      return [].concat(fore(M), roadside(M), wayside(M), lamps, stele(M), restStone(M), paifang(M), souls(M), litter(M), ground(M), field(M), far(M), behind(M));
+      var all = [].concat(fore(M), roadside(M), wayside(M), lamps, stele(M), restStone(M), paifang(M), souls(M), litter(M), ground(M), field(M), far(M), behind(M)); return Q.detail > 2 ? all.concat(lavish(M, all)) : all;
     },
     texture: function (ctx, s, P, D) {
       ctx.clearRect(0, 0, s, s); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
@@ -19702,7 +20425,7 @@ UW.define('worlds/underworld/scenes3d/02-huangquan', ['worlds/underworld/art/rel
  * 2026-12-23 重擺直立構圖：望柱放大（GK）成一道門，正中一輪大月；欄邊幾個背對鏡頭望鄉的魂，前景松枝壓住畫面上緣。
  * 冷銀月光＋幾點暖燈。熱點 id 與原版相同：mirror／steps／rail／ward。人物只用剪影。
  */
-UW.define('worlds/underworld/scenes3d/03-wangxiang-v2', ['worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove'], function (X, S, G, T) {
+UW.define('worlds/underworld/scenes3d/03-wangxiang-v2', ['worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove', 'worlds/underworld/art/lavish'], function (X, S, G, T, E) {
   'use strict';
 
   var Math = globalThis.Math, PI = Math.PI, TAU = PI * 2;
@@ -19820,6 +20543,8 @@ UW.define('worlds/underworld/scenes3d/03-wangxiang-v2', ['worlds/underworld/art/
   function pine(M, x, z, h, lean, seed, pads) {
     var p = [], r = M.rng(seed), n = new M.Part(), c = [0.13, 0.2, 0.165];
     var tr = function (t) { return [x + lean[0] * (t + 0.18 * Math.sin(t * 7)), h * (0.98 * t - 0.12 * Math.sin(t * PI)), z + lean[1] * t + 0.25 * Math.sin(t * 5)]; };
+    // 極致：根部挺直地長出來（原本貼著檯面躺出去，走近看像一截橫木）；t 0.6 以上不變，枝葉位置跟其他畫質一樣
+    if (Q.detail > 2) tr = (function (lay) { return function (t) { var u = clamp(t / 0.6, 0, 1), k = u * u * (3 - 2 * u), v = lay(t); return [mix(x + lean[0] * t * u, v[0], k), v[1] + 0.95 * Math.sin(u * PI) * (1 - 0.4 * u), mix(z + lean[1] * t * u, v[2], k)]; }; })(tr);
     p.push(G.bark(M, path(Q.pick(14, 22, 30), tr), function (t) { return 0.3 * (1 - 0.78 * t); }, Q.pick(7, 11, 16), seed, '#4a3d31', 0.7).noUV());
     pads.forEach(function (d) {
       var a = tr(d[0]), b = [a[0] + d[1], a[1] + d[2], a[2] + d[3]];
@@ -19922,6 +20647,26 @@ UW.define('worlds/underworld/scenes3d/03-wangxiang-v2', ['worlds/underworld/art/
     return p;
   }
 
+  /** 極致畫質才有的細節（art/lavish）：石縫的草與碎石、老松盤過檯面的根、欄邊的祈願木牌、供桌旁的紙元寶、雲裡岩峰上的松與塔。 */
+  function lavish(M, base) {
+    var gy = function () { return 0.03; }, r = M.rng(3107), k, fly = [];
+    for (k = 0; k < 12; k++) fly.push([-6 + 12 * r(), 0.9 + 1.9 * r(), -3.2 + 6.5 * r(), 0.045 + 0.02 * r(), r() * TAU, r()]);
+    var edge = function (r2) { var s = r2(), e = Math.pow(r2(), 2) * 0.9; return s < 0.4 ? [-7.75 + e, 0.02, -3.6 + r2() * 15] : s < 0.8 ? [7.75 - e, 0.02, -3.6 + r2() * 15] : [(r2() < 0.5 ? -1 : 1) * (2.9 + r2() * 4.8), 0.02, EDGE + 0.28 + e * 0.5]; };
+    var top = E.perch(base, [-60, 60, 3.2, 30, -90, -14], 2.2, 70, 7), p = [
+      E.meadow(M, 620, edge, 3101, { h: 0.24, color: '#26322f', tip: '#5c6f6c', seeds: 0.3 }), E.pebbles(M, 520, edge, 3102, { size: 0.04, color: '#5a666e' }),
+      E.ferns(M, [[5.7, 0.02, 4.5, 0.55], [7.1, 0.02, 2.7, 0.6], [-7.2, 0.02, 5.2, 0.5], [6.9, 0.02, 5.8, 0.55], [-7.1, 0.02, -2.2, 0.45]], 3103, '#2c4644'),
+      E.shrooms(M, [[5.9, 0.02, 3.0, 0.055], [6.2, 0.02, 2.3, 0.05], [-7.3, 0.02, 0.8, 0.05], [7.2, 0.02, 0.6, 0.05], [-3.4, 0.02, -3.5, 0.045]], 3104, '#4a86c0'),
+      E.ingots(M, [[-2.15, 0.04, -1.2, 0.24, 44], [-3.55, 0.04, -2.2, 0.2, 30], [2.6, 0.04, -1.7, 0.24, 40]], 3105), E.butterflies(M, fly, '#8ab4ff'),
+      E.pines(M, top.map(function (v, i) { return [v[0], v[1] - 0.25, v[2], 1.6 + 1.6 * ((i * 0.618) % 1)]; }), 3106, '#1a2430')
+    ];
+    [[6.4, 3.6, 0.3], [6.9, 1.6, 0.3]].forEach(function (t, i) { p.push(S.crag(M, t[0] + 0.05, -0.16, t[1], 0.62, 0.42, 0.55, 3112 + i, 4, '#39423c', 0)); p = p.concat(E.roots(M, t[0], t[1], 3114 + i, { gy: function (x1, z1) { return 0.03 + 0.26 * Math.max(0, 1 - Math.hypot(x1 - t[0], z1 - t[1]) / 0.6); }, len: 1.0, r: 0.17, n: 9, color: '#4a3d31' })); });
+    p = p.concat(E.roots(M, 6.4, 3.6, 3108, { gy: gy, len: 2.0, r: 0.12, n: 7, from: 2.2, to: 5.4, color: '#4a3d31' }), E.roots(M, 6.9, 1.6, 3109, { gy: gy, len: 1.7, r: 0.1, n: 6, from: 2.0, to: 4.8, color: '#4a3d31' }));
+    p = p.concat(E.cards(M, [-7.7, 1.02, EDGE + 0.17], [-4.1, 1.0, EDGE + 0.17], { n: 14, sag: 0.05, seed: 3110, s: 0.9 }), E.cards(M, [2.9, 1.0, EDGE + 0.17], [7.7, 1.02, EDGE + 0.17], { n: 19, sag: 0.05, seed: 3111, s: 0.9 }));
+    p = p.concat(E.drips(M, [[-1.02, 0.035, 2.9, 0.3], [1.08, 0.035, 2.5, 0.32], [-1.25, 0.035, 0.9, 0.32], [1.3, 0.035, 0.3, 0.3], [-1.45, 0.035, -1.6, 0.34], [1.75, 0.035, -1.5, 0.3]], 5));
+    [[-27, -34, 1.5, 5], [22, -24, 1.1, 4], [-44, -58, 2.2, 6]].forEach(function (c, i) { var t = E.perch(base, [c[0] - 3, c[0] + 3, 0, 40, c[1] - 3, c[1] + 3], 8, 1, i)[0]; if (t) p = p.concat(E.pagoda(M, { x: t[0], y: t[1] - 0.7, z: t[2], s: c[2] * 0.7, n: c[3], body: '#232c38', roof: '#151c26', glow: '#e09a48', lit: 0.8 })); });
+    return p;
+  }
+
   return {
     id: '03-wangxiang', variant: 'v2', vertexBudget: 360000,
     extent: [-8.5, 8.5],
@@ -19952,6 +20697,7 @@ UW.define('worlds/underworld/scenes3d/03-wangxiang-v2', ['worlds/underworld/art/
       rail:   { p: [-3.45, 0.68, EDGE + 0.1], r: 0.55 },
       ward:   { p: [WARD[0], WARD[1] - 0.6, WARD[2] + 1], r: 2.6 }
     },
+    ultra: { light: { volume: 0.8 } },      // 極致畫質另外加的光與粒子
     particles: [
       { kind: 'smoke', count: 8, min: [4.55, 1.65, -1.55], max: [4.65, 4.6, -1.45] },
       { kind: 'mist', count: 26, min: [-26, -2.6, -34], max: [26, -0.6, -8] },
@@ -19961,8 +20707,8 @@ UW.define('worlds/underworld/scenes3d/03-wangxiang-v2', ['worlds/underworld/art/
     ],
     build: function (M, P, q) {
       Q = q || Q;
-      return [].concat(pine(M, 6.4, 3.6, 5.5, [-5.2, -0.9], 53, [[0.72, -0.9, 0.55, 0.3, 0.8], [0.86, -0.7, 0.6, -0.4, 0.95], [0.98, -0.9, 0.35, 0.2, 0.85], [0.98, 0.3, 0.75, -0.3, 0.7]]), vigil(M), keepsakes(M), souls(M), sides(M), mirror(M), gateway(M), rails(M), terrace(M), banner(M), S.ding(M, Q, 4.6, 0.06, -1.5, 0.2),
-        pine(M, 6.9, 1.6, 6.0, [2.2, -4.2], 31, [[0.5, -1.7, 0.3, 0.6, 1.05], [0.62, 1.4, 0.5, -0.3, 1.0], [0.74, -1.9, 0.5, -0.9, 1.25], [0.86, 0.9, 0.6, -1.2, 1.1], [0.98, -0.9, 0.55, -0.6, 1.3], [0.98, 0.9, 0.2, 0.7, 0.9]]), hometown(M), world(M));
+      var all = [].concat(pine(M, 6.4, 3.6, 5.5, [-5.2, -0.9], 53, [[0.72, -0.9, 0.55, 0.3, 0.8], [0.86, -0.7, 0.6, -0.4, 0.95], [0.98, -0.9, 0.35, 0.2, 0.85], [0.98, 0.3, 0.75, -0.3, 0.7]]), vigil(M), keepsakes(M), souls(M), sides(M), mirror(M), gateway(M), rails(M), terrace(M), banner(M), S.ding(M, Q, 4.6, 0.06, -1.5, 0.2),
+        pine(M, 6.9, 1.6, 6.0, [2.2, -4.2], 31, [[0.5, -1.7, 0.3, 0.6, 1.05], [0.62, 1.4, 0.5, -0.3, 1.0], [0.74, -1.9, 0.5, -0.9, 1.25], [0.86, 0.9, 0.6, -1.2, 1.1], [0.98, -0.9, 0.55, -0.6, 1.3], [0.98, 0.9, 0.2, 0.7, 0.9]]), hometown(M), world(M)); return Q.detail > 2 ? all.concat(lavish(M, all)) : all;
     },
     texture: function (ctx, s, P, D) {
       ctx.clearRect(0, 0, s, s); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
@@ -20276,7 +21022,7 @@ UW.define('worlds/underworld/scenes3d/03-wangxiang', ['worlds/underworld/art/pro
  * 2026-12-23：街底掛滿一層層的小燈籠、霧變薄讓燈浮出來；近處兩個半露臉的客人、畫面上緣垂著無臉面具與破棚當前景。
  * 熱點 id 與原版相同：masks／pawn／fortune／robed／teahouse。
  */
-UW.define('worlds/underworld/scenes3d/04-guishi-v2', ['worlds/underworld/art/relic-models', 'worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove', 'worlds/underworld/art/afar'], function (relicModels, X, S, G, T, F) {
+UW.define('worlds/underworld/scenes3d/04-guishi-v2', ['worlds/underworld/art/relic-models', 'worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove', 'worlds/underworld/art/afar', 'worlds/underworld/art/lavish'], function (relicModels, X, S, G, T, F, E) {
   'use strict';
 
   var Math = globalThis.Math, PI = Math.PI, TAU = PI * 2;
@@ -20592,6 +21338,22 @@ UW.define('worlds/underworld/scenes3d/04-guishi-v2', ['worlds/underworld/art/rel
     return p;
   }
 
+  /** 極致畫質才有的細節（art/lavish）：簷角風鈴、攤前的書疊與紙元寶、牆腳的草與小菇、攀上老屋的藤、簷下的木牌、多幾層橫過街的小燈籠。 */
+  function lavish(M) {
+    var bells = [], p = [], edge = function (r) { return [(r() < 0.5 ? -1 : 1) * (3.0 + Math.pow(r(), 1.4) * 0.75), 0.03, -10 + r() * 24]; };
+    [12.2, 6.4, 0.4, -5.6].forEach(function (z, i) { [-1, 1].forEach(function (s) { [-2.4, 2.4].forEach(function (e) { bells.push([s * 4.12, [2.95, 3.1, 2.75, 3.3][i] + 0.1, z + e, 0.8]); }); }); });
+    [-1, 1].forEach(function (s) { [-1, 1].forEach(function (f) { bells.push([s * 4.15, 5.38, -7.6 + f * 0.98, 1]); }); });
+    add(p, [E.bells(M, bells), E.meadow(M, 420, edge, 4101, { h: 0.2, color: '#26301f', tip: '#5a6644', seeds: 0.2 }), E.pebbles(M, 620, edge, 4102, { size: 0.04, color: '#4a5450' }),
+      E.shrooms(M, [[-3.25, 0.03, 10.4, 0.05], [3.3, 0.03, 9.9, 0.05], [-3.3, 0.03, 2.6, 0.055], [3.35, 0.03, 0.4, 0.05], [-3.2, 0.03, -2.2, 0.05], [3.2, 0.03, -3.6, 0.05], [3.3, 0.03, 6.6, 0.045], [-3.35, 0.03, 7.9, 0.045]], 4103, '#4aa060'),
+      E.ingots(M, [[-3.05, 0.06, 4.75, 0.26, 60], [3.12, 0.06, 3.1, 0.22, 44], [2.98, 0.06, 7.35, 0.24, 52], [-2.98, 0.06, 8.35, 0.2, 34], [-3.02, 0.06, -4.6, 0.24, 40]], 4104),
+      E.climber(M, [{ at: [-5.42, 0.1, 9.4], h: 3.1, w: 1.0, face: PI / 2, n: 7 }, { at: [5.42, 0.1, 2.6], h: 2.9, w: 0.9, face: -PI / 2, n: 7 }, { at: [-3.35, 0.9, -7.42], h: 3.6, w: 0.34, r: 0.18, n: 4 }, { at: [3.35, 0.9, -7.42], h: 2.6, w: 0.34, r: 0.18, n: 3 }], 4105),
+      E.butterflies(M, [[-2.2, 2.0, 7.6, 0.05, 0.5, 0.4], [2.1, 2.3, 5.2, 0.05, 2.2, 0.8], [-0.9, 2.8, 3.4, 0.045, -0.7, 0.6], [1.2, 1.7, 8.2, 0.045, 1.4, 0.3], [0.3, 3.1, 0.6, 0.05, 3.0, 0.7], [-1.8, 2.4, -2.4, 0.05, 0.2, 0.5]], '#7ae08a')]);
+    add(p, E.books(M, [[-3.08, 0.05, 7.4, 0.3, 6], [-3.0, 0.05, 7.05, -0.4, 3], [3.02, 0.05, 5.9, 0.2, 5], [3.15, 0.05, 5.5, -0.3, 7], [3.04, 0.05, -0.9, 0.5, 4], [-3.1, 0.05, -1.4, 0.1, 6]], 4106));
+    add(p, E.cards(M, [-3.32, 3.35, 8.9], [-3.32, 3.35, 4.9], { n: 13, sag: 0.16, seed: 4107, s: 1.1 })); add(p, E.cards(M, [3.32, 3.35, 9.0], [3.32, 3.35, 4.6], { n: 14, sag: 0.16, seed: 4108, s: 1.1 })); add(p, E.cards(M, [-3.1, 3.42, -7.42], [3.1, 3.42, -7.42], { n: 18, sag: 0.22, seed: 4109, s: 1.1 }));
+    [[2.6, 5.75, 11, 0.3], [-2.4, 6.0, 12, 0.32], [-7.0, 6.9, 12, 0.34]].forEach(function (l, i) { add(p, G.lampString(M, [-5.0, l[1], l[0]], [5.0, l[1] + 0.4 * (i - 1), l[0] + 0.7], { n: l[2], s: l[3], sag: 0.95, seed: 31 + i, colors: [[0.72, 0.4, 0.13], [0.66, 0.12, 0.06], [0.16, 0.5, 0.28]] })); });
+    return p;
+  }
+
   return {
     id: '04-guishi', variant: 'v2', vertexBudget: 400000,
     extent: [-6.5, 6.5],
@@ -20622,6 +21384,7 @@ UW.define('worlds/underworld/scenes3d/04-guishi-v2', ['worlds/underworld/art/rel
       robed:    { p: [3.65, 1.4, -1.5], r: 0.95 },
       teahouse: { p: [0.5, 1.6, -10.8], r: 1.3 }
     },
+    ultra: { light: { volume: 0.7 }, lights: [{ pos: [-3.0, 2.05, 6.9], color: [1.5, 0.95, 0.5], radius: 3.6, flicker: 0.8, near: 0.25 }], particles: [{ kind: 'smoke', count: 10, min: [-3.2, 3.0, 9.0], max: [0.6, 4.2, 9.6] }] },      // 極致畫質另外加的光與粒子
     particles: [
       { kind: 'joss', count: 46, min: [-3.6, 0, -12], max: [3.6, 6, 12] },
       { kind: 'ghost', count: 2, min: [-2.6, 0.05, -5], max: [2.6, 1.75, -1] },
@@ -20631,7 +21394,7 @@ UW.define('worlds/underworld/scenes3d/04-guishi-v2', ['worlds/underworld/art/rel
       { kind: 'flame', count: 9, min: [-3.6, 1.6, -9], max: [3.6, 5, 7] },
       { kind: 'shaft', count: 3, min: [-2.5, 0, -18], max: [2.5, 13, -11] }
     ],
-    build: function (M, P, q) { Q = q || Q; return [].concat(fore(M, P), crowd(M), clutter(M), leftSide(M, P), rightSide(M), hanging(M), archway(M), teahouse(M), street(M), houses(M)); },
+    build: function (M, P, q) { Q = q || Q; var all = [].concat(fore(M, P), crowd(M), clutter(M), leftSide(M, P), rightSide(M), hanging(M), archway(M), teahouse(M), street(M), houses(M)); return Q.detail > 2 ? all.concat(lavish(M, all)) : all; },
     texture: function (ctx, s, P, D) {
       ctx.clearRect(0, 0, s, s); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       function R(A) { return { x: A[0] * s, y: A[1] * s, w: (A[2] - A[0]) * s, h: (A[3] - A[1]) * s }; }
@@ -21176,7 +21939,7 @@ UW.define('worlds/underworld/scenes3d/04-guishi', ['worlds/underworld/art/relic-
  * 2026-12-23 重擺直立構圖：橋移到中間偏右、拱得更高，橋頂後方一輪冷月；隊伍裡有一個回頭看你的人；前景垂柳。
  * 熱點 id 同原版：mengpo／bowl／pillar／water／queue；秋娘的出現條件也相同。人物只用剪影，秋娘例外（art/qiu）。
  */
-UW.define('worlds/underworld/scenes3d/05-naihe-v2', ['worlds/underworld/art/relic-models', 'worlds/underworld/art/qiu', 'worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove'], function (relicModels, qiu, X, S, G, T) {
+UW.define('worlds/underworld/scenes3d/05-naihe-v2', ['worlds/underworld/art/relic-models', 'worlds/underworld/art/qiu', 'worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove', 'worlds/underworld/art/lavish'], function (relicModels, qiu, X, S, G, T, E) {
   'use strict';
 
   var Math = globalThis.Math, PI = Math.PI, TAU = PI * 2;
@@ -21392,6 +22155,25 @@ UW.define('worlds/underworld/scenes3d/05-naihe-v2', ['worlds/underworld/art/reli
     return p;
   }
 
+  /** 極致畫質才有的細節（art/lavish）：河岸的叢草與卵石、垂柳盤地的根、亭角的風鈴、爬上亭柱的藤、花上的魂蝶、對岸山稜的松與霧裡的塔。 */
+  function lavish(M, base) {
+    var gy = function (x, z) { return groundY(M, x, z); }, at = function (x, z, s) { return [x, gy(x, z) - 0.01, z, s]; }, clear = function (x, z) { return Math.hypot(x - PX, z - PZ) < 2.95 || Math.abs(x - roadX(z)) < 1.42 || (Math.abs(x + 1.5) < 1.05 && z < 3.2); }, k, bells = [], fly = [], r = M.rng(5107);
+    for (k = 0; k < 6; k++) bells.push([PX + Math.sin(k * TAU / 6) * 3.52, 4.12, PZ + Math.cos(k * TAU / 6) * 3.52, 0.95]);
+    [[-1.4, 4.6], [-2.4, 3.6], [6.2, 2.4], [7.2, 4.4], [-7.4, 3.8], [5.6, 6.6], [-5.4, 6.6]].forEach(function (c) { for (k = 0; k < 3; k++) fly.push([c[0] + (r() - 0.5) * 1.6, 0.75 + r() * 1.1, c[1] + (r() - 0.5) * 1.6, 0.045 + 0.02 * r(), r() * TAU, r()]); });
+    var p = [
+      E.meadow(M, 1700, function (r2) { var x = -11 + r2() * 22, z = shore(x) + 0.35 + Math.pow(r2(), 1.5) * 12; if (clear(x, z) || M.noise(x * 0.6, z * 0.6, 4) < -0.2) return null; return [x, gy(x, z) - 0.02, z]; }, 5101, { h: 0.38, color: '#223028', tip: '#56705e', seeds: 0.35 }),
+      E.pebbles(M, 1300, function (r2) { var x = -11 + r2() * 22, z = shore(x) + (r2() - 0.25) * 1.5; if (r2() < 0.3) { z = -1 + r2() * 11; x = roadX(z) + (r2() < 0.5 ? -1 : 1) * (1.36 + r2() * 0.7); } return Math.hypot(x - PX, z - PZ) < 2.9 ? null : [x, gy(x, z), z]; }, 5102, { size: 0.055, color: '#46534e' }),
+      E.ferns(M, [at(-6.4, 3.3, 0.7), at(-5.0, 3.1, 0.6), at(3.6, 0.5, 0.55), at(5.4, 1.7, 0.7), at(-2.7, 4.4, 0.5), at(3.7, 4.6, 0.55), at(-6.3, 6.2, 0.7), at(8.0, 1.8, 0.7), at(0.4, 5.6, 0.42)], 5103, '#27463a'),
+      E.shrooms(M, [at(-5.1, 4.9, 0.065), at(-6.1, 4.0, 0.06), at(3.25, 2.1, 0.05), at(3.3, 5.2, 0.05), at(-0.1, 4.4, 0.045), at(7.9, 0.6, 0.065), at(5.9, 3.1, 0.06), at(-2.5, 2.9, 0.045)], 5104),
+      E.butterflies(M, fly), E.bells(M, bells),
+      E.climber(M, [2, 3, 4].map(function (i) { var a = i * TAU / 6; return { at: [PX + Math.sin(a) * 2.25, 0.35, PZ + Math.cos(a) * 2.25], h: 2.1, w: 0.6, r: 0.135, face: a + PI, n: 4 }; }).concat([{ at: [BX - 1.62 - 0.21, 0.3, Z0 + 0.6], h: 1.7, w: 0.2, face: -PI / 2, n: 3 }]), 5105),
+      E.pines(M, E.perch(base, [-60, 60, 3, 40, -80, -26], 2.6, 56, 9).map(function (v, i) { return [v[0], v[1] - 0.3, v[2], 1.7 + 1.6 * ((i * 0.618) % 1)]; }), 5106, '#101b1b')
+    ];
+    p.push(S.crag(M, 15.5, -1.4, -38, 6.5, 2.7, 4.2, 5110, 5, '#2a3836', 0), S.crag(M, -21, -1.4, -41, 6, 2.2, 4, 5111, 5, '#2a3836', 0));
+    return p.concat(E.roots(M, -5.6, 4.4, 5108, { gy: gy, len: 2.4, r: 0.14, n: 8 }), E.roots(M, 8.6, 1.0, 5109, { gy: gy, len: 1.8, r: 0.1, n: 7 }),
+      E.pagoda(M, { x: 15.5, y: 0.75, z: -38, s: 1.25, n: 5, body: '#22302e', roof: '#15201f', glow: '#d8923c', lit: 0.8 }), E.pagoda(M, { x: -21, y: 0.4, z: -41, s: 1.0, n: 4, body: '#22302e', roof: '#15201f', glow: '#d8923c', lit: 0.7 }));
+  }
+
   return {
     id: '05-naihe', variant: 'v2', vertexBudget: 360000,
     extent: [-8, 8],
@@ -21423,6 +22205,7 @@ UW.define('worlds/underworld/scenes3d/05-naihe-v2', ['worlds/underworld/art/reli
       water:  { p: [5.6, WATER + 0.05, -6.0], r: 1.4 },
       queue:  { p: [BX, 2.5, -5.2], r: 1.2 }
     },
+    ultra: { light: { volume: 0.85 } },      // 極致畫質另外加的光與粒子
     particles: [
       { kind: 'mist', count: 12, min: [-10, 0.3, 14], max: [10, 1.8, 28] },
       { kind: 'ghost', count: 3, min: [-6, WATER, -9], max: [0, 0.9, -5] },
@@ -21432,7 +22215,7 @@ UW.define('worlds/underworld/scenes3d/05-naihe-v2', ['worlds/underworld/art/reli
       { kind: 'petal', count: 10, min: [-8, 0, -4], max: [9, 5, 9] },
       { kind: 'joss', count: 18, min: [-6, 0, -4], max: [7, 6, 8] }
     ],
-    build: function (M, P, q) { Q = q || Q; return [].concat(fore(M), mementos(M), wayside(M), lampPosts(M), pavilion(M, P), queue(M), bridge(M), land(M), river(M), behind(M)); },
+    build: function (M, P, q) { Q = q || Q; var all = [].concat(fore(M), mementos(M), wayside(M), lampPosts(M), pavilion(M, P), queue(M), bridge(M), land(M), river(M), behind(M)); return Q.detail > 2 ? all.concat(lavish(M, all)) : all; },
     extras: [
       { when: { all: [{ flag: 'qiu-lamp' }, { not: { flag: 'qiu-naihe' } }, { not: { flag: 'wangchuan-return' } }] },
         build: function (M) { return qiu.build(M, { pose: 'stand', lit: true }).map(function (q) { return q.rotate(0, 0.35, 0).move(BX - 2.75, 0.02, -1.0); }); } }
@@ -21722,7 +22505,7 @@ UW.define('worlds/underworld/scenes3d/05-naihe', ['worlds/underworld/art/relic-m
  * 2026-12-23 重擺直立構圖：大月貼著河面升起，擺渡人正好站在月亮前；河裡站著幾個不肯上船、水淹到腰的魂；前景高蘆葦與一支招魂幡。
  * 熱點 id 與原版相同：ferryman／oar／fragments／stone／ghost／qiu／jade；玉珮、秋娘的出現條件也相同。人物只用剪影，秋娘例外。
  */
-UW.define('worlds/underworld/scenes3d/06-wangchuan-v2', ['worlds/underworld/art/qiu', 'worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove', 'worlds/underworld/art/afar'], function (qiu, X, S, G, T, F) {
+UW.define('worlds/underworld/scenes3d/06-wangchuan-v2', ['worlds/underworld/art/qiu', 'worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove', 'worlds/underworld/art/afar', 'worlds/underworld/art/lavish'], function (qiu, X, S, G, T, F, E) {
   'use strict';
 
   var Math = globalThis.Math, PI = Math.PI, TAU = PI * 2;
@@ -21840,7 +22623,7 @@ UW.define('worlds/underworld/scenes3d/06-wangchuan-v2', ['worlds/underworld/art/
     add(p, G.crowd(M, Q, souls, { hats: ['none', 'hood'], bow: 0.35, face: { k: 1.2 }, color: '#151d1f', seed: 11 }));
     souls.forEach(function (s) { p.push(M.torus(0.52, 0.016, 26, 4).scale(1.25, 0.4, 0.85).move(s[0], -0.09, s[2]).paint('#4d7a78', M.MAT.METAL).noUV()); });                 // 腰邊的水紋
     for (k = 0; k < 11; k++) { var t = k / 10; add(p, X.lotusLamp(M, mix(-1.15, 3.6, t) + (r() - 0.5) * 0.9 - 2.2 * Math.sin(t * PI), -0.06, mix(0.2, -10.5, t) + (r() - 0.5) * 0.7 + (Math.abs(t - 0.4) < 0.14 ? 1.5 : 0), 0.22 + r() * 0.08, k % 3 ? '#a8566a' : '#a89a80')); }
-    p.push(S.grass(M, Q.pick(70, 170, 260), function (r2) { var s = r2() < 0.5 ? -1 : 1, z = 4.2 + r2() * 1.9; return [s * (1.25 + r2() * 1.5) - 0.35, 0, z]; }, 19, { color: '#1c241e', h: 1.75, w: 0.02 }));
+    p.push(S.grass(M, Q.pick(70, 170, 260, 190), function (r2) { var s = r2() < 0.5 ? -1 : 1, z = 4.2 + r2() * 1.9; return [s * (1.25 + r2() * 1.5) - 0.35, 0, z]; }, 19, { color: '#1c241e', h: 1.75, w: 0.02 }));
     // 招魂幡：斜插在灘上的竹竿，竿頭垂下長長的白幡
     p.push(S.timber(M, [3.5, -0.2, 5.2], [1.35, 5.35, 4.3], 0.045, 8, '#2c2a1e', 7), S.timber(M, [0.35, 5.2, 4.2], [1.75, 5.3, 4.35], 0.025, 9, '#2c2a1e', 5));
     add(p, G.banner(M, Q, [0.62, 5.2, 4.22], 1.8, 0.27, 4, [1.5, 1.52, 1.4])); add(p, G.banner(M, Q, [1.05, 5.24, 4.27], 1.2, 0.17, 6, [1.1, 0.16, 0.15]));
@@ -21886,6 +22669,25 @@ UW.define('worlds/underworld/scenes3d/06-wangchuan-v2', ['worlds/underworld/art/
     return p;
   }
 
+  /** 極致畫質才有的細節（art/lavish）：灘上的碎石、叢草、蕨，枯柳與浮木的根，爬上大石的藤，水邊的魂蝶，河中小洲上的塔與山稜的松。 */
+  function lavish(M, base) {
+    var gy = function (x, z) { return groundY(M, x, z); }, at = function (x, z, s) { return [x, gy(x, z) - 0.01, z, s]; }, k, fly = [], r = M.rng(6107);
+    for (k = 0; k < 13; k++) fly.push([-7 + 14 * r(), 0.5 + 1.3 * r(), -3 + 8 * r(), 0.045 + 0.022 * r(), r() * TAU, r()]);
+    var p = [
+      E.pebbles(M, 2600, function (r2) { var x = -11 + r2() * 22, z = shore(x) - 0.2 + Math.pow(r2(), 1.4) * 4.6; return [x, gy(x, z), z]; }, 6101, { size: 0.05, color: '#4a5653' }),
+      E.meadow(M, 1500, function (r2) { var x = -10 + r2() * 20, z = shore(x) + 1.5 + Math.pow(r2(), 1.2) * 9; if (way(x, z) > 0.2 || (Math.abs(x) < 1.7 && z > 6) || M.noise(x * 0.6, z * 0.6, 4) < -0.15 || Math.hypot(x + 2.4, z - 3.9) < 0.6) return null; return [x, gy(x, z) - 0.02, z]; }, 6102, { h: 0.36, color: '#222f2a', tip: '#587064', seeds: 0.4 }),
+      E.ferns(M, [at(-5.5, 4.3, 0.65), at(-3.0, 3.7, 0.45), at(4.1, 4.3, 0.55), at(6.1, 3.3, 0.6), at(-6.7, 5.7, 0.7), at(-2.6, 5.6, 0.5), at(3.4, 6.4, 0.55), at(6.8, 5.8, 0.6)], 6103, '#27463c'),
+      E.shrooms(M, [at(-5.1, 3.9, 0.06), at(-3.5, 3.75, 0.05), at(4.3, 3.9, 0.055), at(5.8, 3.9, 0.05), at(-6.9, 4.3, 0.065), at(2.3, 3.4, 0.045), at(-2.1, 5.0, 0.045)], 6104, '#38a08c'),
+      E.butterflies(M, fly), E.climber(M, [{ at: [5.0, 0.3, 3.62], h: 1.3, w: 0.75, face: -0.45, n: 3 }], 6105),
+      E.pines(M, E.perch(base, [-80, 80, 3, 40, -100, -25], 2.8, 60, 11).map(function (v, i) { return [v[0], v[1] - 0.3, v[2], 2.0 + 1.8 * ((i * 0.618) % 1)]; }), 6106, '#101c1e'),
+      S.crag(M, -13.5, -1.0, -37, 7, 2.3, 4.4, 6110, 5, '#24322f', 0), S.crag(M, 21, -1.0, -42, 6, 2.0, 4, 6111, 5, '#24322f', 0)
+    ];
+    add(p, E.roots(M, -7.6, 5.0, 6108, { gy: gy, len: 2.6, r: 0.15, n: 9 })); add(p, E.roots(M, 3.1, 2.1, 6109, { gy: function (x, z) { return Math.max(gy(x, z), -0.12) + 0.05; }, len: 1.5, r: 0.1, n: 5, from: -0.6, to: 1.3, color: '#4a433a' }));
+    add(p, E.drips(M, [[-1.72, 2.55], [-1.25, 3.5], [1.62, 5.35]].map(function (c) { return [c[0], gy(c[0], c[1]) + 0.01, c[1], 0.24]; }), 7));
+    add(p, E.pagoda(M, { x: -13.5, y: 0.9, z: -37, s: 0.95, n: 5, body: '#1e2c2b', roof: '#121c1c', glow: '#d8923c', lit: 0.8 })); add(p, E.pagoda(M, { x: 21, y: 0.6, z: -42, s: 0.95, n: 4, body: '#1e2c2b', roof: '#121c1c', glow: '#3fa08c', lit: 0.7 }));
+    return p;
+  }
+
   return {
     id: '06-wangchuan', variant: 'v2', vertexBudget: 330000,
     extent: [-8, 8],
@@ -21919,6 +22721,7 @@ UW.define('worlds/underworld/scenes3d/06-wangchuan-v2', ['worlds/underworld/art/
       qiu:       { p: [-3.2, 1.0, 1.6], r: 0.7 },
       jade:      { p: [-2.4, 0.18, 3.9], r: 0.4 }
     },
+    ultra: { light: { volume: 0.9 } },      // 極致畫質另外加的光與粒子
     particles: [
       { kind: 'mist', count: 12, min: [-10, 0.3, 14], max: [10, 1.8, 28] },
       { kind: 'flame', count: 13, min: [-8, 0.2, -14], max: [9, 2.6, 3] },
@@ -21927,7 +22730,7 @@ UW.define('worlds/underworld/scenes3d/06-wangchuan-v2', ['worlds/underworld/art/
       { kind: 'petal', count: 8, min: [-8, 0, -4], max: [8, 4, 9] },
       { kind: 'joss', count: 18, min: [-6, 0, -5], max: [6, 5, 8] }
     ],
-    build: function (M, P, q) { Q = q || Q; return [].concat(gloomy(M), banks(M), wayside(M), boat(M), shoreThings(M), fragments(M), land(M), river(M), behind(M)); },
+    build: function (M, P, q) { Q = q || Q; var all = [].concat(gloomy(M), banks(M), wayside(M), boat(M), shoreThings(M), fragments(M), land(M), river(M), behind(M)); return Q.detail > 2 ? all.concat(lavish(M, all)) : all; },
     texture: function (ctx, s, P, D) {
       ctx.clearRect(0, 0, s, s); var w = 0.3 * s, h = 0.7 * s; ctx.textAlign = 'center'; ctx.textBaseline = 'middle'; ctx.font = 'bold ' + Math.round(w * 0.78) + 'px ' + D.serifFont();
       ['忘', '川'].forEach(function (c, i) { var y = h * (0.27 + i * 0.42); ctx.fillStyle = 'rgba(8,11,12,0.9)'; ctx.fillText(c, w / 2 + 4, y + 5); ctx.fillStyle = 'rgba(70,150,138,0.85)'; ctx.fillText(c, w / 2, y); });
@@ -22179,7 +22982,7 @@ UW.define('worlds/underworld/scenes3d/06-wangchuan', ['worlds/underworld/art/qiu
  * 2026-12-23 重擺直立構圖：大座與判官放大 1.42 倍、椅背後一片暗紅的光，烏紗帽下只看得到眼睛；紅毯兩側衙役夾道，毯上跪著一個銬著鐵鍊的魂；前景垂著破幔與鐵鍊。
  * 熱點 id 與原版相同：mirror／gavel／ledger／brush／couplet；業鏡補齊（karma-mirror）鏡面亮起。
  */
-UW.define('worlds/underworld/scenes3d/07-panguan-v2', ['worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove'], function (X, S, G, T) {
+UW.define('worlds/underworld/scenes3d/07-panguan-v2', ['worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove', 'worlds/underworld/art/lavish'], function (X, S, G, T, E) {
   'use strict';
 
   var Math = globalThis.Math, PI = Math.PI, TAU = PI * 2;
@@ -22448,6 +23251,22 @@ UW.define('worlds/underworld/scenes3d/07-panguan-v2', ['worlds/underworld/art/pr
     return add(p, S.ding(M, Q, 0, 0, 0, 0).map(function (q) { return q.scale(0.72).move(0, 0.12, -1.5); }));      // 案前香爐
   }
 
+  /** 極致畫質才有的細節（art/lavish）：架邊一疊疊生死簿與散落的卷軸、香爐旁的紙元寶、燭台下的蠟淚、柱間垂著的名牌、樑下的銅鈴、毯邊一排排的燭火。 */
+  function lavish(M) {
+    var p = [], r = M.rng(7107), bk = [], sc = [], k, s;
+    for (k = 0; k < 22; k++) { s = k % 2 ? 1 : -1; bk.push([s * (5.55 + 0.75 * r()), 0.03, -1.4 + 11.4 * r(), r() * PI, 2 + Math.floor(r() * 8)]); }
+    [[-2.05, -1.35, 5], [2.05, -1.35, 7], [-2.4, -1.15, 3], [2.42, -1.1, 4]].forEach(function (b) { bk.push([b[0], 0.03, b[1], r(), b[2]]); });
+    for (k = 0; k < 18; k++) { s = k % 2 ? 1 : -1; sc.push([s * (1.35 + 3.4 * r()), 0.035, -0.9 + 9.6 * r(), r() * PI]); }
+    add(p, E.books(M, bk, 7101)); add(p, E.scrolls(M, sc));
+    p.push(E.ingots(M, [[-0.75, 0.05, -1.25, 0.24, 50], [0.78, 0.05, -1.3, 0.24, 50], [-5.6, 0.05, 1.0, 0.3, 40], [5.6, 0.05, 1.2, 0.3, 40]], 7102));
+    // 毯邊的矮燭：一對一對往公案排
+    for (k = 0; k < 7; k++) [-1, 1].forEach(function (e, i) { var z = 7.4 - k * 1.35; add(p, X.candles(M, e * 1.17, 0.035, z, 2 + (k + i) % 2, 7200 + k * 2 + i, 0.06)); });
+    add(p, E.drips(M, [[-1.55, 0.036, 2.35, 0.24, '#5a1f18'], [1.55, 0.036, 2.35, 0.24, '#5a1f18'], [-1.5, 0.036, 5.6, 0.24, '#5a1f18'], [1.5, 0.036, 5.6, 0.24, '#5a1f18']], 9));
+    [-1, 1].forEach(function (e, i) { add(p, E.cards(M, [e * 4.25, 5.0, 0.4], [e * 4.25, 5.0, 3.6], { n: 13, sag: 0.4, seed: 7103 + i, s: 1.35 })); add(p, E.cards(M, [e * 4.25, 5.0, 4.4], [e * 4.25, 5.0, 7.6], { n: 13, sag: 0.4, seed: 7105 + i, s: 1.35 })); });
+    p.push(E.bells(M, [[-2.3, 7.1, 0.23, 1.5], [2.3, 7.1, 0.23, 1.5], [-3.2, 7.1, -3.0, 1.4], [3.2, 7.1, -3.0, 1.4]]));
+    return p;
+  }
+
   return {
     id: '07-panguan', variant: 'v2', vertexBudget: 330000,
     extent: [-6.5, 6.5],
@@ -22478,6 +23297,7 @@ UW.define('worlds/underworld/scenes3d/07-panguan-v2', ['worlds/underworld/art/pr
       brush:   { p: [1.08, TOP + 0.42, DZ - 0.06], r: 0.36 },
       couplet: { p: [6.85, 3.2, -2.0], r: 1.3 }
     },
+    ultra: { light: { volume: 0.42 }, lights: [{ pos: [-3.75, 2.5, -1.9], color: [0.35, 0.95, 1.05], radius: 4.5, flicker: 0.3 }, { pos: [5.7, 1.5, 3.2], color: [1.3, 0.72, 0.34], radius: 4.5, flicker: 0.7 }], particles: [{ kind: 'smoke', count: 10, min: [-0.1, 0.8, -1.6], max: [0.1, 3.0, -1.4] }] },      // 極致畫質另外加的光與粒子
     particles: [
       { kind: 'flame', count: 9, min: [-5.5, 1.2, -6], max: [5.5, 5, 7] },
       { kind: 'joss', count: 12, min: [-4, 0, -2], max: [4, 6, 11] },
@@ -22486,7 +23306,7 @@ UW.define('worlds/underworld/scenes3d/07-panguan-v2', ['worlds/underworld/art/pr
       { kind: 'shaft', count: 2, min: [-6.6, 0, 0], max: [-5.2, 8, 7] },
       { kind: 'shaft', count: 2, min: [5.2, 0, 0], max: [6.6, 8, 7] }
     ],
-    build: function (M, P, q) { Q = q || Q; return [].concat(gloomy(M), furnish(M), archive(M), dais(M), karmaMirror(M), columns(M), talismans(M), shell(M), facade(M)); },
+    build: function (M, P, q) { Q = q || Q; var all = [].concat(gloomy(M), furnish(M), archive(M), dais(M), karmaMirror(M), columns(M), talismans(M), shell(M), facade(M)); return Q.detail > 2 ? all.concat(lavish(M, all)) : all; },
     extras: [
       { when: { flag: 'karma-mirror' },
         build: function (M) {
@@ -22957,7 +23777,7 @@ UW.define('worlds/underworld/scenes3d/07-panguan', ['worlds/underworld/art/props
  * 2026-12-23：六道門各有一個走進去的魂、門光照亮霧氣；最後一盞魂燈周圍排著六盞已經熄了的（合起來七盞）；巨輪垂下鐵鍊。
  * 熱點 id 與原版相同：wheel／doors／tablet／lamp；搖過還魂鈴（way-home）後第 2 道門換成病房的暖光。
  */
-UW.define('worlds/underworld/scenes3d/08-lunhui-v2', ['worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove', 'worlds/underworld/art/afar'], function (X, S, G, T, F) {
+UW.define('worlds/underworld/scenes3d/08-lunhui-v2', ['worlds/underworld/art/props', 'worlds/underworld/art/sculpt', 'worlds/underworld/art/gloom', 'worlds/underworld/art/trove', 'worlds/underworld/art/afar', 'worlds/underworld/art/lavish'], function (X, S, G, T, F, E) {
   'use strict';
 
   var Math = globalThis.Math, PI = Math.PI, TAU = PI * 2;
@@ -23183,6 +24003,21 @@ UW.define('worlds/underworld/scenes3d/08-lunhui-v2', ['worlds/underworld/art/pro
     return add(p, S.ding(M, Q, 0, 0.1, 0, 0.3).reduce(function (o, q) { return o.concat([-1, 1].map(function (s) { return q.clone().scale(0.8).move(s * 6.5, 0, 0.3); })); }, []));
   }
 
+  /** 極致畫質才有的細節（art/lavish）：往六道門飛去的一群魂蝶、壇縫的草與小菇、門簷的銅鈴、供燭的蠟淚、浮石上的松、雲海盡頭的塔。 */
+  function lavish(M, base) {
+    var p = [], r = M.rng(8107), fly = [], bells = [], k;
+    for (k = 0; k < 44; k++) { var t = r(), d = doorPos(k % 6), a = r() * TAU; fly.push([mix(Math.sin(a) * 3.2, d.x * 0.9, t) + (r() - 0.5), 0.8 + 2.6 * r(), mix(2.6 + Math.cos(a) * 2, d.z * 0.85, t) + (r() - 0.5), 0.045 + 0.03 * r(), d.yaw + PI + (r() - 0.5) * 1.2, r()]); }
+    for (k = 0; k < 6; k++) { var e = doorPos(k), c = Math.cos(e.yaw), s = Math.sin(e.yaw); [-1, 1].forEach(function (m) { var lx = m * 1.6, lz = 0.62; bells.push([e.x + lx * c + lz * s, 4.32, e.z - lx * s + lz * c, 0.8]); }); }
+    var rim = function (r2) { var a2 = r2() * TAU, d2 = 9.75 - Math.pow(r2(), 1.6) * 1.9; if (Math.abs(a2 < PI ? a2 : a2 - TAU) < 0.22) return null; return [Math.sin(a2) * d2, 0.0, Math.cos(a2) * d2]; };
+    p.push(E.butterflies(M, fly, '#a48cff'), E.bells(M, bells), E.meadow(M, 700, rim, 8101, { h: 0.26, color: '#22243a', tip: '#6a64a0', seeds: 0.35 }), E.pebbles(M, 700, rim, 8102, { size: 0.045, color: '#565d72' }),
+      E.shrooms(M, [[-8.6, 0, 2.6, 0.07], [8.7, 0, 2.4, 0.07], [-6.2, 0, 6.8, 0.06], [6.3, 0, 6.6, 0.06], [-8.9, 0, -0.8, 0.07], [8.8, 0, -0.9, 0.07], [-5.9, 0, 2.9, 0.05], [5.7, 0, 6.0, 0.05]], 8103, '#7a54d8'),
+      E.ferns(M, [[-8.8, 0, 3.6, 0.6], [8.7, 0, 3.4, 0.6], [-7.4, 0, 5.7, 0.5], [7.5, 0, 5.5, 0.5], [-9.0, 0, 0.6, 0.55], [9.0, 0, 0.5, 0.55]], 8104, '#34386a'),
+      E.pines(M, E.perch(base, [-70, 70, 0.6, 14, -74, -5.2], 2.2, 70, 13).filter(function (v) { return Math.abs(v[0]) > 10 || v[2] < -20; }).map(function (v, i) { return [v[0], v[1] - 0.2, v[2], (v[2] < -40 ? 2.2 : 0.9) + 0.9 * ((i * 0.618) % 1)]; }), 8105, '#15162a'));
+    add(p, E.drips(M, [[-1.95, 0.034, 1.75, 0.3], [2.0, 0.034, 1.6, 0.3], [-2.6, 0.034, 5.4, 0.28], [2.9, 0.034, 5.2, 0.28], [-3.6, 0.034, 3.0, 0.34]], 11));
+    [[-26, -70, 1.7, 6], [30, -68, 1.7, 6], [52, -48, 1.8, 5]].forEach(function (g, i) { var q = E.perch(base, [g[0] - 5, g[0] + 5, 0, 40, g[1] - 5, g[1] + 5], 20, 1, i)[0]; if (q) add(p, E.pagoda(M, { x: q[0], y: q[1] - 0.8, z: q[2], s: g[2], n: g[3], body: '#24264a', roof: '#14152c', glow: '#c09048', lit: 0.8 })); });
+    return p;
+  }
+
   return {
     id: '08-lunhui', variant: 'v2', vertexBudget: 330000,
     extent: [-8, 8],
@@ -23209,6 +24044,7 @@ UW.define('worlds/underworld/scenes3d/08-lunhui-v2', ['worlds/underworld/art/pro
       tablet: { p: [-4.6, 1.3, 2.2], r: 0.95 },
       lamp:   { p: [0, 1.3, 3.0], r: 0.5 }
     },
+    ultra: { light: { volume: 0.8 } },      // 極致畫質另外加的光與粒子
     particles: [
       { kind: 'flame', count: 16, min: [-9, 0.8, -9], max: [9, 7.5, 5] },
       { kind: 'joss', count: 14, min: [-6, 0, -5], max: [6, 8, 7] },
@@ -23218,7 +24054,7 @@ UW.define('worlds/underworld/scenes3d/08-lunhui-v2', ['worlds/underworld/art/pro
       { kind: 'mist', count: 26, min: [-24, -3, -26], max: [24, -1, 14] },
       { kind: 'mist', count: 18, min: [-14, -2.4, 11], max: [14, 0.4, 40] }
     ],
-    build: function (M, P, q) { Q = q || Q; return [].concat(lastLamp(M), rites(M), gloomy(M), sides(M), tablet(M), doors(M), altar(M), wheel(M), beyond(M)); },
+    build: function (M, P, q) { Q = q || Q; var all = [].concat(lastLamp(M), rites(M), gloomy(M), sides(M), tablet(M), doors(M), altar(M), wheel(M), beyond(M)); return Q.detail > 2 ? all.concat(lavish(M, all)) : all; },
     texture: function (ctx, s, P, D) {
       ctx.clearRect(0, 0, s, s); ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
       REALM.forEach(function (name, i) {
